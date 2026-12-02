@@ -568,6 +568,169 @@ var _ = Describe("GCP E2E", Ordered, func() {
 	})
 
 	// ---------------------------------------------------------------
+	// E2E-GCP-08: one node cannot enable canIpForward
+	//
+	// Late in the ordered suite because it deliberately disrupts one
+	// established peer. E2E-GCP-05 is the only spec after it and removes
+	// the configuration and all managed peers.
+	// ---------------------------------------------------------------
+	Context("E2E-GCP-08: Isolate canIpForward failure", func() {
+		It("should skip only the failed node and recover after the fault is lifted", func(ctx context.Context) {
+			By("choosing one established router node as the forwarding failure")
+			nodes, err := routerNodes(ctx)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(len(nodes)).To(BeNumerically(">=", 2), "the isolation check needs one failed and one healthy router node")
+			victim := nodes[0]
+			victimPeers := nodePeerNames(&victim)
+			// Every speaker that is not the victim is a control: checking
+			// only one would let a reconcile that wrongly removed a third
+			// speaker's peers pass the isolation check.
+			var controlPeers []string
+			for i := 1; i < len(nodes); i++ {
+				controlPeers = append(controlPeers, nodePeerNames(&nodes[i])...)
+			}
+			operatorAccount, err := operatorServiceAccount(ctx)
+			Expect(err).NotTo(HaveOccurred())
+
+			cfg := &networkingapi.BGPCloudConfiguration{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: configCR.Name}, cfg)).To(Succeed())
+			Expect(cfg.Spec.ForwardingNodeSelector).To(BeEmpty(), "forwarding selector cleanup did not complete")
+			originalSelector := maps.Clone(cfg.Spec.ForwardingNodeSelector)
+			selectorChanged := false
+			faultAttached := false
+			var fault *forwardingFault
+
+			DeferCleanup(func(ctx context.Context) {
+				// Every restoration is attempted: an assertion failing part
+				// way would end the callback and skip the rest, leaving a
+				// binding the fault moved put back nowhere.
+				var cleanupErrs []error
+				if faultAttached {
+					By("restoring the operator's role binding")
+					// The one restoration nothing re-arms: left undone, the
+					// operator stays on the fault role and the next run
+					// fails in setup. Retried the way the Compute
+					// restorations are; detach re-reads the policy, so a
+					// retry is safe whatever the failed attempt wrote.
+					if err := retryTransient(func() error { return fault.detach(ctx) }); err != nil {
+						cleanupErrs = append(cleanupErrs, fmt.Errorf("restoring the operator's role binding: %w", err))
+					}
+				}
+				if err := setCanIPForward(ctx, &victim, true); err != nil {
+					cleanupErrs = append(cleanupErrs, fmt.Errorf("restoring canIpForward: %w", err))
+				}
+				if selectorChanged {
+					fresh := &networkingapi.BGPCloudConfiguration{}
+					if err := k8sClient.Get(ctx, types.NamespacedName{Name: configCR.Name}, fresh); err != nil {
+						cleanupErrs = append(cleanupErrs, fmt.Errorf("reading the configuration: %w", err))
+					} else {
+						patch := client.MergeFrom(fresh.DeepCopy())
+						fresh.Spec.ForwardingNodeSelector = maps.Clone(originalSelector)
+						if err := k8sClient.Patch(ctx, fresh, patch); err != nil {
+							cleanupErrs = append(cleanupErrs, fmt.Errorf("restoring the forwarding selector: %w", err))
+						}
+					}
+				}
+				Expect(errors.Join(cleanupErrs...)).NotTo(HaveOccurred())
+			})
+
+			before, err := managedPeerNames(ctx)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(before).To(ContainElements(victimPeers))
+			Expect(before).To(ContainElements(controlPeers))
+
+			By("binding the operator to a role that cannot update instances")
+			fault, err = newForwardingFault(ctx, operatorAccount)
+			Expect(err).NotTo(HaveOccurred(),
+				"the GCP E2E identity needs permission to manage project IAM roles and bindings")
+			// Armed before the write: a fault that committed but whose
+			// response was lost would otherwise stay in place, because the
+			// assertion ends the spec before the flag is set. detach is
+			// idempotent, so cleanup is safe whatever the write did.
+			faultAttached = true
+			Expect(fault.attach(ctx)).To(Succeed())
+			Expect(setCanIPForward(ctx, &victim, false)).To(Succeed(), "E2E and operator identities must differ")
+
+			By("changing generation without changing the effective router set")
+			patch := client.MergeFrom(cfg.DeepCopy())
+			cfg.Spec.ForwardingNodeSelector = maps.Clone(cfg.Spec.RouterNodeSelector)
+			// Armed before the write, for the same reason as the fault.
+			selectorChanged = true
+			Expect(k8sClient.Patch(ctx, cfg, patch)).To(Succeed())
+			failureGeneration := cfg.Generation
+
+			By("waiting for the partial cloud pass to report the victim")
+			Eventually(func(g Gomega) {
+				// Re-arm the fault: the credential operator re-mints the
+				// operator's binding on its own schedule, and a repair it
+				// managed in between is undone before the next look.
+				g.Expect(fault.attach(ctx)).To(Succeed())
+				g.Expect(setCanIPForward(ctx, &victim, false)).To(Succeed())
+				fresh := &networkingapi.BGPCloudConfiguration{}
+				g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: configCR.Name}, fresh)).To(Succeed())
+				g.Expect(fresh.Status.Phase).To(Equal(networkingapi.PhaseDegraded))
+				cond := meta.FindStatusCondition(fresh.Status.Conditions, networkingapi.ConditionCloudResourcesReconciled)
+				g.Expect(cond).NotTo(BeNil())
+				g.Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+				g.Expect(cond.Reason).To(Equal("CloudReconcileFailed"))
+				g.Expect(cond.ObservedGeneration).To(Equal(failureGeneration))
+				// The message names the GCE instance, which the provider
+				// ID carries; the Node's own name only happens to match
+				// it on GCP.
+				vm, parseErr := gcpplatform.ParseProviderID(victim.Spec.ProviderID)
+				g.Expect(parseErr).NotTo(HaveOccurred())
+				g.Expect(cond.Message).To(ContainSubstring(vm.Name))
+			}).WithTimeout(reconcileTimeout).WithPolling(pollInterval).Should(Succeed())
+
+			By("waiting for the unsafe victim peers to be removed while the control peers stay")
+			Eventually(func(g Gomega) {
+				// Re-armed here too, for the same reason as above: a
+				// re-minted binding half-way through would let the operator
+				// repair the victim and put its peers back.
+				g.Expect(fault.attach(ctx)).To(Succeed())
+				current, listErr := managedPeerNames(ctx)
+				g.Expect(listErr).NotTo(HaveOccurred())
+				for _, peer := range victimPeers {
+					g.Expect(current).NotTo(ContainElement(peer))
+				}
+				g.Expect(current).To(ContainElements(controlPeers))
+			}).WithTimeout(reconcileTimeout).WithPolling(pollInterval).Should(Succeed())
+
+			By("restoring the operator's role and relying on the degraded retry to recover")
+			Expect(fault.detach(ctx)).To(Succeed())
+			faultAttached = false
+
+			By("waiting for forwarding, the peers, and Ready status")
+			Eventually(func(g Gomega) {
+				vm, parseErr := gcpplatform.ParseProviderID(victim.Spec.ProviderID)
+				g.Expect(parseErr).NotTo(HaveOccurred())
+				instance, getErr := computeSvc.Instances.Get(vm.Project, vm.Zone, vm.Name).Context(ctx).Do()
+				g.Expect(getErr).NotTo(HaveOccurred())
+				g.Expect(instance.CanIpForward).To(BeTrue())
+				current, listErr := managedPeerNames(ctx)
+				g.Expect(listErr).NotTo(HaveOccurred())
+				g.Expect(current).To(ContainElements(victimPeers))
+				g.Expect(current).To(ContainElements(controlPeers))
+				fresh := &networkingapi.BGPCloudConfiguration{}
+				g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: configCR.Name}, fresh)).To(Succeed())
+				g.Expect(fresh.Status.Phase).To(Equal(networkingapi.PhaseReady))
+			}).WithTimeout(reconcileTimeout).WithPolling(pollInterval).Should(Succeed())
+
+			By("restoring the original forwarding selector")
+			fresh := &networkingapi.BGPCloudConfiguration{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: configCR.Name}, fresh)).To(Succeed())
+			patch = client.MergeFrom(fresh.DeepCopy())
+			fresh.Spec.ForwardingNodeSelector = maps.Clone(originalSelector)
+			Expect(k8sClient.Patch(ctx, fresh, patch)).To(Succeed())
+			restoredGeneration := fresh.Generation
+			Eventually(func() error {
+				return e2e.CloudPassDone(ctx, k8sClient, configCR.Name, restoredGeneration)
+			}).WithTimeout(reconcileTimeout).WithPolling(pollInterval).Should(Succeed())
+			selectorChanged = false
+		})
+	})
+
+	// ---------------------------------------------------------------
 	// E2E-GCP-05: deletion order and cleanup
 	// ---------------------------------------------------------------
 	Context("E2E-GCP-05: Deletion cleanup", func() {
@@ -737,6 +900,25 @@ func setCanIPForward(ctx context.Context, node *corev1.Node, enabled bool) error
 	return waitZoneOp(ctx, vm.Zone, op)
 }
 
+func operatorServiceAccount(ctx context.Context) (string, error) {
+	request := &unstructured.Unstructured{}
+	request.SetGroupVersionKind(gcpplatform.CredentialsRequestGVK)
+	if err := k8sClient.Get(ctx, types.NamespacedName{
+		Name: gcpplatform.CredentialsRequestName, Namespace: gcpplatform.CredentialsRequestNamespace,
+	}, request); err != nil {
+		return "", err
+	}
+	email, _, _ := unstructured.NestedString(request.Object, "spec", "providerSpec", "serviceAccountEmail")
+	if email != "" {
+		return email, nil
+	}
+	account, _, _ := unstructured.NestedString(request.Object, "status", "providerStatus", "serviceAccountID")
+	if account == "" {
+		return "", errors.New("operator CredentialsRequest does not name a service account")
+	}
+	return account + "@" + bgpConfig.Spec.GCP.Project + ".iam.gserviceaccount.com", nil
+}
+
 // retryTransient retries a call GCP refused for its own reasons.
 //
 // These helpers are how a spec perturbs the estate so it can watch the
@@ -746,16 +928,23 @@ func setCanIPForward(ctx context.Context, node *corev1.Node, enabled bool) error
 // error. Please try again", on an Instances.Update, with the cluster
 // entirely healthy either side of it.
 //
-// Only server-side refusals are retried. A 4xx means the request was
-// wrong, which is a real failure and should stay one.
+// Server-side refusals and transport failures are retried; a transport
+// failure carries no status and the request may not have reached Google
+// at all, which is transient by nature -- and when it did reach Google,
+// a re-read and a rewrite is what the idempotent helpers already do. A
+// 4xx means the request was wrong, which is a real failure and should
+// stay one. A cancelled context is not retried: the caller is gone.
 func retryTransient(call func() error) error {
 	var err error
 	for attempt := 0; attempt < 4; attempt++ {
 		if err = call(); err == nil {
 			return nil
 		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
 		var apiErr *googleapi.Error
-		if !errors.As(err, &apiErr) || apiErr.Code < 500 {
+		if errors.As(err, &apiErr) && apiErr.Code < 500 {
 			return err
 		}
 		time.Sleep(time.Duration(attempt+1) * 5 * time.Second)
