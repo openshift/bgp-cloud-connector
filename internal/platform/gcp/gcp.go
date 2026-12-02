@@ -121,23 +121,54 @@ func (p *Platform) ReconcileNodes(ctx context.Context, nodes []platform.RouterNo
 		return err
 	}
 
-	for _, node := range routerNodes {
-		changed, err := p.compute.EnsureCanIPForward(ctx, node)
+	forwardingNodes := make([]platform.RouterNode, 0, len(nodes))
+	var unknownNodes []platform.RouterNode
+	var forwardingErrs []error
+	for i, node := range routerNodes {
+		changed, known, err := p.compute.EnsureCanIPForward(ctx, node)
 		if err != nil {
 			platform.RecordCloudAPIError(platform.PlatformGCP, platform.OpNodeForwarding)
-			return fmt.Errorf("enabling IP forwarding on %q: %w", node.Name, err)
+			forwardingErrs = append(forwardingErrs, fmt.Errorf("node %q: %w", node.Name, err))
+			if !known {
+				unknownNodes = append(unknownNodes, nodes[i])
+			}
+			continue
 		}
+		forwardingNodes = append(forwardingNodes, nodes[i])
 		if changed {
 			logger.Info("enabled canIpForward", "instance", node.Name)
 		}
 	}
+	forwardingErr := errors.Join(forwardingErrs...)
+	if forwardingErr != nil {
+		forwardingErr = fmt.Errorf("enabling IP forwarding: %w", forwardingErr)
+	}
+	logger.Info("IP forwarding reconciled",
+		"nodeCount", len(forwardingNodes), "unknownNodeCount", len(unknownNodes),
+		"skippedNodeCount", len(nodes)-len(forwardingNodes)-len(unknownNodes))
 
-	speakerNodes, err := toRouterNodes(platform.Speakers(nodes))
+	// selectedSpeakers is every speaker the selection names, however
+	// forwarding went for it. It answers one question only -- is there
+	// anything to peer at all -- because that is a property of the
+	// selection, not of the survivors: with every speaker failed, the
+	// peer list still has to be reconciled, to none.
+	selectedSpeakers := platform.Speakers(nodes)
+	if len(selectedSpeakers) == 0 {
+		return forwardingErr
+	}
+	// speakerNodes are the speakers whose forwarding is enabled: they get
+	// spokes and desired peers.
+	speakerNodes, err := toRouterNodes(platform.Speakers(forwardingNodes))
 	if err != nil {
 		return err
 	}
-	if len(speakerNodes) == 0 {
-		return nil
+	// preservedNodes are the speakers whose forwarding state could not be
+	// read: they keep the spokes and peers they already have. A speaker
+	// known unable to forward is in neither list, which is how its peers
+	// come to be removed.
+	preservedNodes, err := toRouterNodes(platform.Speakers(unknownNodes))
+	if err != nil {
+		return err
 	}
 
 	if p.cfg.NestedVirt {
@@ -145,7 +176,11 @@ func (p *Platform) ReconcileNodes(ctx context.Context, nodes []platform.RouterNo
 			changed, err := p.compute.EnsureNestedVirtualization(ctx, node)
 			if err != nil {
 				platform.RecordCloudAPIError(platform.PlatformGCP, platform.OpNodeForwarding)
-				return fmt.Errorf("enabling nested virtualization on %q: %w", node.Name, err)
+				// The forwarding failures are joined rather than dropped:
+				// they name the nodes that cannot forward, which is what
+				// the degraded condition is read for.
+				return errors.Join(forwardingErr,
+					fmt.Errorf("enabling nested virtualization on %q: %w", node.Name, err))
 			}
 			if changed {
 				logger.Info("enabled nested virtualization", "instance", node.Name)
@@ -157,14 +192,15 @@ func (p *Platform) ReconcileNodes(ctx context.Context, nodes []platform.RouterNo
 	// appliance spoke, so the spokes come before the peers. A site-to-site
 	// mismatch leaves the spokes' instances reconciled, so the peers are
 	// still brought into line before it is returned.
-	spokeChanges, err := ReconcileNCCSpokes(ctx, p.ncc, p.cfg.NCCHubName, p.cfg.NCCSpokePrefix, p.cfg.SiteToSite, speakerNodes)
+	spokeNodes := append(append([]RouterNode(nil), speakerNodes...), preservedNodes...)
+	spokeChanges, err := ReconcileNCCSpokes(ctx, p.ncc, p.cfg.NCCHubName, p.cfg.NCCSpokePrefix, p.cfg.SiteToSite, spokeNodes)
 	var mismatch error
 	switch {
 	case errors.Is(err, errSiteToSiteFixed):
 		mismatch = fmt.Errorf("reconciling NCC spokes: %w", err)
 	case err != nil:
 		platform.RecordCloudAPIError(platform.PlatformGCP, platform.OpNCC)
-		return fmt.Errorf("reconciling NCC spokes: %w", err)
+		return errors.Join(forwardingErr, fmt.Errorf("reconciling NCC spokes: %w", err))
 	}
 	if spokeChanges > 0 {
 		logger.Info("NCC spokes updated", "changes", spokeChanges)
@@ -173,23 +209,25 @@ func (p *Platform) ReconcileNodes(ctx context.Context, nodes []platform.RouterNo
 	topology, err := p.compute.GetRouterTopology(ctx, p.cfg.CloudRouterName)
 	if err != nil {
 		platform.RecordCloudAPIError(platform.PlatformGCP, platform.OpPeer)
-		return fmt.Errorf("reading Cloud Router %q topology: %w", p.cfg.CloudRouterName, err)
+		return errors.Join(forwardingErr, fmt.Errorf("reading Cloud Router %q topology: %w", p.cfg.CloudRouterName, err))
 	}
-	changed, err := p.compute.ReconcilePeers(ctx, p.cfg.CloudRouterName, p.cfg.ClusterID, speakerNodes, topology, int(p.cfg.LocalASN))
+	changed, managedPeers, err := p.compute.ReconcilePeers(ctx, p.cfg.CloudRouterName, p.cfg.ClusterID, speakerNodes, preservedNodes, topology, int(p.cfg.LocalASN))
 	if err != nil {
 		platform.RecordCloudAPIError(platform.PlatformGCP, platform.OpPeer)
-		return fmt.Errorf("reconciling Cloud Router peers: %w", err)
+		return errors.Join(forwardingErr, fmt.Errorf("reconciling Cloud Router peers: %w", err))
 	}
 	// Unlike AWS and Azure, nothing is read back here. ReconcilePeers writes
 	// the Cloud Router's whole peer list in one patch, so it either applied or
 	// returned the error above; there is no half-written state for a re-read
-	// to catch, and asking again would only cost another API call.
-	managed := len(desiredPeers(p.cfg.ClusterID, speakerNodes, topology, int(p.cfg.LocalASN)))
-	platform.SetCloudPeersManaged(platform.PlatformGCP, float64(managed))
+	// to catch, and asking again would only cost another API call. The
+	// managed count is what the reconcile itself left behind, preserved
+	// peers included, which is what the gauge reports on the other
+	// platforms.
+	platform.SetCloudPeersManaged(platform.PlatformGCP, float64(managedPeers))
 	if changed {
 		logger.Info("Cloud Router peers updated", "router", p.cfg.CloudRouterName, "nodes", len(speakerNodes))
 	}
-	return mismatch
+	return errors.Join(forwardingErr, mismatch)
 }
 
 // Cleanup releases the Cloud Router peers and NCC spokes this platform made.

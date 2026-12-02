@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -42,14 +43,26 @@ type computeClient struct {
 	routers *compute.RoutersService
 }
 
-func (c *computeClient) EnsureCanIPForward(ctx context.Context, node RouterNode) (bool, error) {
+// EnsureCanIPForward turns on canIpForward on the node's instance and
+// reports:
+//
+//   - changed: the flag was off and this call turned it on;
+//   - known:   whether the node was shown unable to forward. True when the
+//     instance was read with the flag off and the update was refused or
+//     failed, so the flag is still off -- an errored submission counts
+//     as failed, the way AWS treats its synchronous modify. False when
+//     the instance could not be read, or the update's completion could
+//     not be observed: the state is unknown rather than unsafe, and the
+//     caller keeps the node's peers;
+//   - err:     the error, if any.
+func (c *computeClient) EnsureCanIPForward(ctx context.Context, node RouterNode) (bool, bool, error) {
 	zone := shortZone(node.Zone)
 	inst, err := c.inst.Get(c.project, zone, node.Name).Context(ctx).Do()
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	if inst.CanIpForward {
-		return false, nil
+		return false, true, nil
 	}
 	inst.CanIpForward = true
 	op, err := c.inst.Update(c.project, zone, node.Name, inst).
@@ -57,12 +70,15 @@ func (c *computeClient) EnsureCanIPForward(ctx context.Context, node RouterNode)
 		Context(ctx).
 		Do()
 	if err != nil {
-		return false, err
+		return false, true, err
 	}
 	if err := c.waitZoneOp(ctx, zone, op); err != nil {
-		return false, err
+		if errors.Is(err, errOperationFailed) {
+			return false, true, err
+		}
+		return false, false, err
 	}
-	return true, nil
+	return true, true, nil
 }
 
 func (c *computeClient) EnsureNestedVirtualization(ctx context.Context, node RouterNode) (bool, error) {
@@ -92,6 +108,11 @@ func (c *computeClient) EnsureNestedVirtualization(ctx context.Context, node Rou
 	return true, nil
 }
 
+// errOperationFailed reports a compute operation that ran and failed: the
+// change was definitively not made. A failure to read the operation's status
+// is not this error, and leaves what happened unknown.
+var errOperationFailed = errors.New("operation failed")
+
 func (c *computeClient) waitZoneOp(ctx context.Context, zone string, op *compute.Operation) error {
 	if op == nil {
 		return nil
@@ -108,7 +129,7 @@ func (c *computeClient) waitZoneOp(ctx context.Context, zone string, op *compute
 		}
 		if cur.Status == "DONE" {
 			if cur.Error != nil {
-				return fmt.Errorf("operation failed: %v", cur.Error)
+				return fmt.Errorf("%w: %v", errOperationFailed, cur.Error)
 			}
 			return nil
 		}
@@ -141,29 +162,68 @@ func (c *computeClient) GetRouterTopology(ctx context.Context, routerName string
 	}, nil
 }
 
-func (c *computeClient) ReconcilePeers(ctx context.Context, routerName, clusterName string, nodes []RouterNode, topology *CloudRouterTopology, frrASN int) (bool, error) {
+// ReconcilePeers brings the router's peer list to what the nodes deserve
+// and reports what it left in place: managedPeers counts the cluster's own
+// peers in the final list, the speakers' and the preserved ones' alike, for
+// the gauge that reports how many peers the reconcile stands behind.
+func (c *computeClient) ReconcilePeers(ctx context.Context, routerName, clusterName string, nodes, preservedNodes []RouterNode, topology *CloudRouterTopology, frrASN int) (bool, int, error) {
 	r, err := c.routers.Get(c.project, c.region, routerName).Context(ctx).Do()
 	if err != nil {
-		return false, err
+		return false, 0, err
 	}
 
-	desired := mergePeers(r.BgpPeers, desiredPeers(clusterName, nodes, topology, frrASN), clusterName)
+	desired := desiredPeers(clusterName, nodes, topology, frrASN)
+	desired = append(desired, existingPeersForNodes(r.BgpPeers, preservedNodes, clusterName)...)
+	desired = mergePeers(r.BgpPeers, desired, clusterName)
+
+	managedPeers := 0
+	for _, peer := range desired {
+		if peer != nil && isOurPeer(peer.Name, clusterName) {
+			managedPeers++
+		}
+	}
 
 	currentSet := buildPeerSet(r.BgpPeers)
 	desiredSet := buildPeerSet(desired)
 	if currentSet.Equal(desiredSet) {
-		return false, nil
+		return false, managedPeers, nil
 	}
 
-	patch := &compute.Router{BgpPeers: desired}
+	// The patch has to say "no peers" out loud. Routers.Patch is a JSON
+	// merge patch, and the SDK leaves an empty slice out of the request,
+	// which GCP reads as "leave the field alone": with every managed peer
+	// excluded and no foreign ones to keep, the router would keep peers
+	// the reconcile meant to remove. ForceSendFields makes the empty list
+	// itself the request. Google documents bgpPeers: [] as removing all
+	// peers, and mergePeers never returns nil, so the field is an array.
+	patch := &compute.Router{
+		BgpPeers:        desired,
+		ForceSendFields: []string{"BgpPeers"},
+	}
 	op, err := c.routers.Patch(c.project, c.region, routerName, patch).Context(ctx).Do()
 	if err != nil {
-		return false, err
+		return false, 0, err
 	}
 	if err := c.waitRegionOp(ctx, op); err != nil {
-		return false, err
+		return false, 0, err
 	}
-	return true, nil
+	return true, managedPeers, nil
+}
+
+// existingPeersForNodes preserves, but never creates, peers for nodes whose
+// forwarding state could not be read.
+func existingPeersForNodes(existing []*compute.RouterBgpPeer, nodes []RouterNode, clusterName string) []*compute.RouterBgpPeer {
+	preservedIPs := make(map[string]bool, len(nodes))
+	for _, node := range nodes {
+		preservedIPs[node.IPAddress] = true
+	}
+	var preserved []*compute.RouterBgpPeer
+	for _, peer := range existing {
+		if peer != nil && isOurPeer(peer.Name, clusterName) && preservedIPs[peer.PeerIpAddress] {
+			preserved = append(preserved, peer)
+		}
+	}
+	return preserved
 }
 
 func (c *computeClient) ClearPeers(ctx context.Context, routerName, clusterName string) (bool, error) {
@@ -205,7 +265,7 @@ func (c *computeClient) waitRegionOp(ctx context.Context, op *compute.Operation)
 		}
 		if cur.Status == "DONE" {
 			if cur.Error != nil {
-				return fmt.Errorf("operation failed: %v", cur.Error)
+				return fmt.Errorf("%w: %v", errOperationFailed, cur.Error)
 			}
 			return nil
 		}
