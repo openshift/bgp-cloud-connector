@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
@@ -32,6 +33,7 @@ import (
 	ginkgotypes "github.com/onsi/ginkgo/v2/types"
 	. "github.com/onsi/gomega"
 
+	"golang.org/x/oauth2/google"
 	"google.golang.org/api/compute/v1"
 	"google.golang.org/api/networkconnectivity/v1"
 	"google.golang.org/api/option"
@@ -62,6 +64,9 @@ var (
 	// for the reason the AWS suite talks to EC2 directly: a suite that
 	// observes through the code under test cannot see a fault in it.
 	computeSvc *compute.Service
+	// googleHTTP talks to the JSON APIs the SDK has no client for here:
+	// IAM roles and the project's own policy.
+	googleHTTP *http.Client
 	nccSvc     *networkconnectivity.Service
 
 	bgpConfig  *networkingapi.BGPCloudConfiguration
@@ -131,6 +136,8 @@ var _ = BeforeSuite(func() {
 	// server, which is what internal/platform/gcp/credentials.go is for.
 	ctx := context.Background()
 	computeSvc, err = compute.NewService(ctx, option.WithScopes(compute.CloudPlatformScope))
+	Expect(err).NotTo(HaveOccurred())
+	googleHTTP, err = google.DefaultClient(ctx, compute.CloudPlatformScope)
 	Expect(err).NotTo(HaveOccurred())
 	nccSvc, err = networkconnectivity.NewService(ctx, option.WithScopes(compute.CloudPlatformScope))
 	Expect(err).NotTo(HaveOccurred())
