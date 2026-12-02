@@ -46,11 +46,11 @@ metadata:
     capabilities: Basic Install
     categories: Networking
     containerImage: controller:latest
-    createdAt: "2026-11-05T11:39:45Z"
+    createdAt: "2026-12-02T21:24:00Z"
     description: Automates L3 direct routing between CUDN Pod networks and external
       networks via BGP on OpenShift. Cloud platform aware — auto-discovers BGP infrastructure
-      on AWS (VPC Route Server) and Azure (Route Server), and works on-premise with
-      explicit configuration.
+      on AWS (VPC Route Server), Azure (Route Server), and GCP (Cloud Router), and
+      works on-premise with explicit configuration.
     features.operators.openshift.io/disconnected: "true"
     features.operators.openshift.io/fips-compliant: "true"
     features.operators.openshift.io/proxy-aware: "true"
@@ -67,7 +67,7 @@ metadata:
     operatorframework.io/arch.amd64: supported
     operatorframework.io/arch.arm64: supported
     operatorframework.io/os.linux: supported
-  name: bgp-cloud-connector.v1.1.1
+  name: bgp-cloud-connector.v1.2.0
   namespace: placeholder
 spec:
   apiservicedefinitions: {}
@@ -92,7 +92,7 @@ spec:
     Cluster User Defined Networks (CUDN) and external networks via BGP
     on OpenShift. Core BGP and CUDN functionality works on any OpenShift
     cluster with external BGP servers. When platform configuration is
-    provided (e.g. AWS or Azure), the operator auto-discovers cloud BGP
+    provided (e.g. AWS, Azure, or GCP), the operator auto-discovers cloud BGP
     infrastructure and manages cloud-side networking resources. It
     replaces manual in-cluster configuration steps by reconciling
     FRRConfiguration, ClusterUserDefinedNetwork, and
@@ -409,4 +409,4 @@ spec:
   minKubeVersion: 1.31.0
   provider:
     name: Red Hat
-  version: 1.1.1
+  version: 1.2.0
