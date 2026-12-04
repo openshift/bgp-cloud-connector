@@ -18,14 +18,14 @@ func (*errTopology) GetRouterTopology(context.Context, string) (*CloudRouterTopo
 
 type errForward struct{ recordingCompute }
 
-func (*errForward) EnsureCanIPForward(context.Context, RouterNode) (bool, error) {
-	return false, errGCP
+func (*errForward) EnsureCanIPForward(context.Context, RouterNode) (bool, bool, error) {
+	return false, true, errGCP
 }
 
 type errPeers struct{ recordingCompute }
 
-func (*errPeers) ReconcilePeers(context.Context, string, string, []RouterNode, *CloudRouterTopology, int) (bool, error) {
-	return false, errGCP
+func (*errPeers) ReconcilePeers(context.Context, string, string, []RouterNode, []RouterNode, *CloudRouterTopology, int) (bool, int, error) {
+	return false, 0, errGCP
 }
 
 type errSpokes struct{ recordingNCC }
@@ -103,6 +103,46 @@ func TestGCPMetrics_APIErrorsIncrement(t *testing.T) {
 // TestGCPMetrics_PeersManagedGauge counts a peer per Cloud Router interface,
 // not per node: every router node peers with every interface, so a gauge that
 // counted nodes would report half the sessions that exist.
+// countedForwarding fails one node's forwarding read, as forwardingCompute
+// does, and hands ReconcileNodes an explicit managed count: a number the
+// gauge can only have by pass-through, never by recomputing it from the
+// node lists.
+type countedForwarding struct {
+	forwardingCompute
+	managed int
+}
+
+func (c *countedForwarding) ReconcilePeers(_ context.Context, _, _ string, _, preserved []RouterNode, _ *CloudRouterTopology, _ int) (bool, int, error) {
+	c.preservedNodes = append([]RouterNode(nil), preserved...)
+	return false, c.managed, nil
+}
+
+// TestGCPMetrics_PeersManagedGaugeCountsPreserved covers the gauge when a
+// speaker's forwarding state could not be read: the preserved node reaches
+// the peer reconcile, and the count it returns -- whatever the reconcile
+// left on the router -- is what the gauge reports. A gauge that recomputed
+// the count from the speakers would report 0 here.
+func TestGCPMetrics_PeersManagedGaugeCountsPreserved(t *testing.T) {
+	compute := &countedForwarding{
+		forwardingCompute: forwardingCompute{
+			recordingCompute: recordingCompute{topology: testTopology()},
+			results:          map[string]forwardingResult{"worker-a": {err: errors.New("read failed")}},
+		},
+		managed: 3,
+	}
+
+	err := testPlatform(compute, &recordingNCC{}).ReconcileNodes(context.Background(), testMetricsNodes())
+	if err == nil {
+		t.Fatal("want the inspection failure returned")
+	}
+	if len(compute.preservedNodes) != 1 || compute.preservedNodes[0].Name != "worker-a" {
+		t.Fatalf("preserved nodes = %v, want worker-a", compute.preservedNodes)
+	}
+	if got := platform.PeersManagedValue(platform.PlatformGCP); got != 3 {
+		t.Fatalf("cloud_peers_managed: got %v, want 3: the count the reconcile returned", got)
+	}
+}
+
 func TestGCPMetrics_PeersManagedGauge(t *testing.T) {
 	p := testPlatform(&recordingCompute{topology: testTopology()}, &recordingNCC{})
 

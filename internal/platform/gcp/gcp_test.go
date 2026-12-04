@@ -3,6 +3,7 @@ package gcp
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/openshift/bgp-cloud-connector/internal/platform"
@@ -14,11 +15,29 @@ type recordingCompute struct {
 	reconcilePeers int
 	canIPForward   int
 	nestedVirt     int
+	peerNodes      []RouterNode
+	preservedNodes []RouterNode
 }
 
-func (c *recordingCompute) EnsureCanIPForward(context.Context, RouterNode) (bool, error) {
+type forwardingResult struct {
+	known bool
+	err   error
+}
+
+type forwardingCompute struct {
+	recordingCompute
+	results map[string]forwardingResult
+}
+
+func (c *forwardingCompute) EnsureCanIPForward(_ context.Context, node RouterNode) (bool, bool, error) {
 	c.canIPForward++
-	return false, nil
+	result := c.results[node.Name]
+	return false, result.known, result.err
+}
+
+func (c *recordingCompute) EnsureCanIPForward(context.Context, RouterNode) (bool, bool, error) {
+	c.canIPForward++
+	return false, true, nil
 }
 
 func (c *recordingCompute) EnsureNestedVirtualization(context.Context, RouterNode) (bool, error) {
@@ -30,9 +49,18 @@ func (c *recordingCompute) GetRouterTopology(context.Context, string) (*CloudRou
 	return c.topology, nil
 }
 
-func (c *recordingCompute) ReconcilePeers(context.Context, string, string, []RouterNode, *CloudRouterTopology, int) (bool, error) {
+func (c *recordingCompute) ReconcilePeers(_ context.Context, _, _ string, nodes, preserved []RouterNode, topology *CloudRouterTopology, _ int) (bool, int, error) {
 	c.reconcilePeers++
-	return false, nil
+	c.peerNodes = append([]RouterNode(nil), nodes...)
+	c.preservedNodes = append([]RouterNode(nil), preserved...)
+	// A peer per interface, preserved nodes' existing pairs included, the
+	// way the real count does. The error fakes run with no topology at
+	// all, so a missing one counts one interface rather than crashing.
+	interfaces := 1
+	if topology != nil && len(topology.InterfaceNames) > 0 {
+		interfaces = len(topology.InterfaceNames)
+	}
+	return false, (len(nodes) + len(preserved)) * interfaces, nil
 }
 
 func (c *recordingCompute) ClearPeers(context.Context, string, string) (bool, error) {
@@ -173,5 +201,60 @@ func TestReconcileNodes_SiteToSiteMismatchStillReconcilesPeers(t *testing.T) {
 	}
 	if compute.reconcilePeers != 1 {
 		t.Errorf("ReconcilePeers called %d times, want 1", compute.reconcilePeers)
+	}
+}
+
+func TestReconcileNodes_ForwardingFailureSkipsNodeAndContinues(t *testing.T) {
+	refusal := errors.New("permission denied")
+	compute := &forwardingCompute{
+		recordingCompute: recordingCompute{topology: testTopology()},
+		results: map[string]forwardingResult{
+			"victim":  {known: true, err: refusal},
+			"control": {known: true},
+		},
+	}
+	nodes := []platform.RouterNode{
+		{Name: "victim", ProviderID: "gce://project/us-east1-b/victim", PrivateIP: "10.0.128.2"},
+		{Name: "control", ProviderID: "gce://project/us-east1-c/control", PrivateIP: "10.0.128.3"},
+	}
+
+	err := testPlatform(compute, &recordingNCC{}).ReconcileNodes(context.Background(), nodes)
+	if !errors.Is(err, refusal) || !strings.Contains(err.Error(), "victim") {
+		t.Fatalf("ReconcileNodes error = %v, want victim refusal", err)
+	}
+	if compute.canIPForward != 2 {
+		t.Errorf("EnsureCanIPForward called %d times, want 2", compute.canIPForward)
+	}
+	if len(compute.peerNodes) != 1 || compute.peerNodes[0].Name != "control" {
+		t.Errorf("peer nodes = %v, want only control", compute.peerNodes)
+	}
+	if len(compute.preservedNodes) != 0 {
+		t.Errorf("preserved nodes = %v, want none", compute.preservedNodes)
+	}
+}
+
+func TestReconcileNodes_UnknownForwardingPreservesExistingPeer(t *testing.T) {
+	inspectionFailure := errors.New("read failed")
+	compute := &forwardingCompute{
+		recordingCompute: recordingCompute{topology: testTopology()},
+		results: map[string]forwardingResult{
+			"unknown": {err: inspectionFailure},
+			"control": {known: true},
+		},
+	}
+	nodes := []platform.RouterNode{
+		{Name: "unknown", ProviderID: "gce://project/us-east1-b/unknown", PrivateIP: "10.0.128.2"},
+		{Name: "control", ProviderID: "gce://project/us-east1-c/control", PrivateIP: "10.0.128.3"},
+	}
+
+	err := testPlatform(compute, &recordingNCC{}).ReconcileNodes(context.Background(), nodes)
+	if !errors.Is(err, inspectionFailure) {
+		t.Fatalf("ReconcileNodes error = %v, want inspection failure", err)
+	}
+	if len(compute.peerNodes) != 1 || compute.peerNodes[0].Name != "control" {
+		t.Errorf("peer nodes = %v, want only control", compute.peerNodes)
+	}
+	if len(compute.preservedNodes) != 1 || compute.preservedNodes[0].Name != "unknown" {
+		t.Errorf("preserved nodes = %v, want only unknown", compute.preservedNodes)
 	}
 }
