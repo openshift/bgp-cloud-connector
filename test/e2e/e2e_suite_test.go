@@ -138,6 +138,11 @@ var _ = BeforeSuite(func() {
 	)).To(Succeed())
 	Expect(ns.Name).To(BeEmpty(),
 		"namespace app1 already exists — delete it before running E2E tests")
+
+	// A cloud suite killed during its spec 09 leaves a stuck frr-k8s pod
+	// behind, and E2E-03 requires every frr-k8s pod to be Running.
+	By("removing a stuck frr-k8s pod a previous run left behind")
+	Expect(DeleteStuckFRRPod(ctx, k8sClient)).To(Succeed())
 })
 
 func loadManifest(path string, obj runtime.Object) {
