@@ -82,11 +82,12 @@
         "rebaseWhen": "behind-base-branch"
       },
       {
-        "description": "Auto-merge label for main-branch Konflux Tekton catalog reference bumps",
+        "description": "Auto-merge label for Tekton catalog and konflux-test updates on main",
         "matchManagers": ["tekton"],
         "matchJsonata": ["baseBranch = 'main'"],
         "matchPackageNames": [
-          "/^quay.io/konflux-ci/tekton-catalog//"
+          "/^quay.io/konflux-ci/tekton-catalog//",
+          "quay.io/konflux-ci/konflux-test"
         ],
         "addLabels": ["allow-automatic-merge"]
       }
