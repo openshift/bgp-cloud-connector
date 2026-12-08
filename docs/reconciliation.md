@@ -73,7 +73,9 @@ Phase 5: Reconcile AWS Resources (if spec.aws configured)
   │   its forwarding state could not be read, existing peers are preserved but
   │   missing peers are not created. An inventory containing no speakers leaves
   │   existing peers in place. Nodes that match only forwardingNodeSelector are
-  │   never peered.
+  │   never peered. A speaker whose old peer on an endpoint is still deleting
+  │   gets its new peer on a later pass: the pass is not recorded as done and
+  │   requeues within 10 seconds (30 while Degraded).
   ├── NOTE: forwarding is intentionally never reverted. Removing a node from
   │   the selector, or unsetting forwardingNodeSelector entirely, leaves the
   │   cloud-side forwarding flag enabled. The flag is harmless once set, and

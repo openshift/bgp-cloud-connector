@@ -419,6 +419,8 @@ func (r *BGPCloudConfigurationReconciler) Reconcile(ctx context.Context, req ctr
 		ObservedGeneration: config.Generation,
 	})
 
+	var peersPending bool
+
 	// Phase 5: Reconcile cloud resources (if configured)
 	if cloudPlatform != nil && cloudReconcileDue {
 		log.Info("Phase 5: reconciling cloud resources")
@@ -441,34 +443,49 @@ func (r *BGPCloudConfigurationReconciler) Reconcile(ctx context.Context, req ctr
 				ObservedGeneration: config.Generation,
 			})
 		}
-		if err := cloudPlatform.ReconcileNodes(ctx, routerNodes); err != nil {
+		// A pending peer is a wait, not a fault, and the pass is not recorded
+		// as done: with the inventory unchanged, a recorded pass keeps the
+		// next ones off the cloud until the resync is due. The phase is left
+		// alone, since every BGPRouting waits for it to be Ready.
+		err := cloudPlatform.ReconcileNodes(ctx, routerNodes)
+		peersPending = errors.Is(err, platform.ErrPeersPending)
+		if err != nil && !peersPending {
 			res, err := r.setDegraded(ctx, config, *baselineStatus, networkingapi.ConditionCloudResourcesReconciled,
 				ReasonCloudReconcileFailed, fmt.Sprintf("failed to reconcile cloud resources: %v", err))
 			return r.emitIncompleteIfWritten(config, incompleteEvent, res, err)
 		}
-		now := metav1.Now()
-		config.Status.LastCloudReconcileTime = &now
-		config.Status.LastCloudReconciledInventoryHash = inventoryHash
-		if readyPhase {
-			meta.SetStatusCondition(&config.Status.Conditions, metav1.Condition{
-				Type:               networkingapi.ConditionCloudResourcesReconciled,
-				Status:             metav1.ConditionTrue,
-				Reason:             ReasonReconciled,
-				Message:            "Cloud BGP peerings and forwarding settings reconciled",
-				ObservedGeneration: config.Generation,
-			})
+
+		if peersPending {
+			log.Info("a route server peer is waiting for an earlier one to finish deleting, requeueing")
 		} else {
-			meta.SetStatusCondition(&config.Status.Conditions, metav1.Condition{
-				Type:               networkingapi.ConditionCloudResourcesReconciled,
-				Status:             metav1.ConditionFalse,
-				Reason:             ReasonNodesIncomplete,
-				Message:            "Cloud resources reconciled only for complete selected nodes",
-				ObservedGeneration: config.Generation,
-			})
+			now := metav1.Now()
+			config.Status.LastCloudReconcileTime = &now
+			config.Status.LastCloudReconciledInventoryHash = inventoryHash
+			if readyPhase {
+				meta.SetStatusCondition(&config.Status.Conditions, metav1.Condition{
+					Type:               networkingapi.ConditionCloudResourcesReconciled,
+					Status:             metav1.ConditionTrue,
+					Reason:             ReasonReconciled,
+					Message:            "Cloud BGP peerings and forwarding settings reconciled",
+					ObservedGeneration: config.Generation,
+				})
+			} else {
+				meta.SetStatusCondition(&config.Status.Conditions, metav1.Condition{
+					Type:               networkingapi.ConditionCloudResourcesReconciled,
+					Status:             metav1.ConditionFalse,
+					Reason:             ReasonNodesIncomplete,
+					Message:            "Cloud resources reconciled only for complete selected nodes",
+					ObservedGeneration: config.Generation,
+				})
+			}
 		}
 	}
 
 	res, err := r.completeReconcile(ctx, config, *baselineStatus, readyPhase)
+	if err == nil && peersPending && config.Status.Phase != networkingapi.PhaseDegraded &&
+		(res.RequeueAfter == 0 || res.RequeueAfter > 10*time.Second) {
+		res = ctrl.Result{RequeueAfter: 10 * time.Second}
+	}
 	return r.emitIncompleteIfWritten(config, incompleteEvent, res, err)
 }
 

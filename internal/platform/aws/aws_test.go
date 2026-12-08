@@ -1546,8 +1546,9 @@ func TestReconcilePeers_SkipsPruningPeersAlreadyGoing(t *testing.T) {
 // EC2 keeps returning a peer after it is deleted. A deleted peer holds no
 // address, so it must not count as one already existing, or the operator never
 // replaces a peer that was removed out from under it and drift is never
-// repaired. A deleting peer does still hold its address, so it does count, and
-// the replacement waits for the next pass.
+// repaired. A deleting peer does still hold its address, so it does count: the
+// replacement waits for a later pass, and the reconcile reports
+// platform.ErrPeersPending so that pass comes soon.
 func TestReconcilePeers_RecreatesOverADeletedPeer(t *testing.T) {
 	managedTag := []ec2types.Tag{{Key: aws.String("managed-by"), Value: aws.String("bgp-cloud-connector/test-cluster")}}
 	mock := &mockEC2{
@@ -1572,8 +1573,8 @@ func TestReconcilePeers_RecreatesOverADeletedPeer(t *testing.T) {
 		{Name: "node-a", PrivateIP: "10.0.1.10", Zone: "us-east-1a", ProviderID: "aws:///us-east-1a/i-a"},
 	}
 
-	if err := p.reconcileRouteServerPeers(context.Background(), nodes, nil); err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	if err := p.reconcileRouteServerPeers(context.Background(), nodes, nil); !errors.Is(err, platform.ErrPeersPending) {
+		t.Fatalf("got %v, want platform.ErrPeersPending: ep-a2's peer is still deleting", err)
 	}
 
 	// ep-a1's peer is gone, so the node needs a new one there. ep-a2's is
@@ -1587,6 +1588,106 @@ func TestReconcilePeers_RecreatesOverADeletedPeer(t *testing.T) {
 	}
 	if len(mock.deletePeerCalls) != 0 {
 		t.Errorf("expected no deletes, got %d", len(mock.deletePeerCalls))
+	}
+}
+
+// deletingPeersMock lists one managed peer per endpoint, all for ip and all
+// deleting, and answers instance lookups as managedPeersMock does except
+// for the instances in failInstances, whose lookups fail.
+func deletingPeersMock(ip string, endpoints []string, failInstances ...string) *mockEC2 {
+	mock := managedPeersMock(nil)
+	forwarding := mock.describeInstFunc
+	mock.describeInstFunc = func(input *ec2.DescribeInstancesInput) (*ec2.DescribeInstancesOutput, error) {
+		for _, id := range failInstances {
+			if input.InstanceIds[0] == id {
+				return nil, errors.New("ec2 API timeout")
+			}
+		}
+
+		return forwarding(input)
+	}
+
+	mock.describePeersFunc = func(_ *ec2.DescribeRouteServerPeersInput) (*ec2.DescribeRouteServerPeersOutput, error) {
+		out := make([]ec2types.RouteServerPeer, 0, len(endpoints))
+		for _, ep := range endpoints {
+			peer := testManagedPeer(ep, ip)
+			peer.State = ec2types.RouteServerPeerStateDeleting
+			out = append(out, peer)
+		}
+
+		return &ec2.DescribeRouteServerPeersOutput{RouteServerPeers: out}, nil
+	}
+
+	return mock
+}
+
+// TestReconcileNodes_ReportsPeersPendingBehindDeletingPeer pins what happens
+// to a router whose old peers EC2 is still removing, as when its labels come
+// back moments after they went. No replacement is built beside a deleting
+// peer, and the reconcile must say so: reported as success, the controller
+// records the inventory as reconciled and does not try again until its
+// resync, so the router goes unpeered for up to five minutes.
+func TestReconcileNodes_ReportsPeersPendingBehindDeletingPeer(t *testing.T) {
+	mock := deletingPeersMock("10.0.1.10", []string{"ep-a1", "ep-a2"})
+	p := &Platform{
+		ec2Client:     mock,
+		endpointsByAZ: map[string][]string{"us-east-1a": {"ep-a1", "ep-a2"}},
+		localASN:      65001,
+		clusterID:     "test-cluster",
+	}
+	nodes := []platform.RouterNode{
+		{Name: "node-a", PrivateIP: "10.0.1.10", Zone: "us-east-1a", ProviderID: "aws:///us-east-1a/i-a"},
+	}
+
+	err := p.ReconcileNodes(context.Background(), nodes)
+	if !errors.Is(err, platform.ErrPeersPending) {
+		t.Fatalf("ReconcileNodes returned %v, want platform.ErrPeersPending while the node's old peers are deleting", err)
+	}
+
+	// The controller reports this message in status, and it is all there is
+	// to go on if the wait never ends.
+	for _, want := range []string{"10.0.1.10", "ep-a1", "ep-a2"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not name %s", err, want)
+		}
+	}
+
+	if len(mock.createPeerCalls) != 0 {
+		t.Errorf("created %d peers beside deleting ones, want none", len(mock.createPeerCalls))
+	}
+
+	if len(mock.deletePeerCalls) != 0 {
+		t.Errorf("reissued %d deletes, want none", len(mock.deletePeerCalls))
+	}
+}
+
+// TestReconcileNodes_FailureIsNotReportedAsPeersPending pins that a real
+// failure in the same pass is not hidden behind the wait. The controller
+// waits out ErrPeersPending without reporting a fault, so returning it
+// alongside a failure would keep that failure out of the status.
+func TestReconcileNodes_FailureIsNotReportedAsPeersPending(t *testing.T) {
+	mock := deletingPeersMock("10.0.1.10", []string{"ep-a1"}, "i-b")
+	p := &Platform{
+		ec2Client: mock,
+		endpointsByAZ: map[string][]string{
+			"us-east-1a": {"ep-a1"},
+			"us-east-1b": {"ep-b1"},
+		},
+		localASN:  65001,
+		clusterID: "test-cluster",
+	}
+	nodes := []platform.RouterNode{
+		{Name: "node-a", PrivateIP: "10.0.1.10", Zone: "us-east-1a", ProviderID: "aws:///us-east-1a/i-a"},
+		{Name: "node-b", PrivateIP: "10.0.2.20", Zone: "us-east-1b", ProviderID: "aws:///us-east-1b/i-b"},
+	}
+
+	err := p.ReconcileNodes(context.Background(), nodes)
+	if err == nil {
+		t.Fatal("ReconcileNodes returned nil, want the failed instance lookup for node-b")
+	}
+
+	if errors.Is(err, platform.ErrPeersPending) {
+		t.Errorf("ReconcileNodes returned %v, which reports a wait alongside a failure", err)
 	}
 }
 

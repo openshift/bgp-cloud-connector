@@ -78,6 +78,13 @@ type DiscoveryResult struct {
 // it out rather than reporting the operator degraded.
 var ErrCredentialsPending = errors.New("waiting for the cluster to provide cloud credentials")
 
+// ErrPeersPending reports that a reconcile did everything else it had to
+// do but left a node without a peer it needs, because the cloud is still
+// removing an earlier peer at the same address. Like ErrCredentialsPending
+// it is not a fault: the controller does not count the pass as complete and
+// tries again shortly.
+var ErrPeersPending = errors.New("waiting for the cloud to finish deleting a peer at the same address")
+
 // CredentialError reports that a platform could not authenticate against its
 // cloud. It lives here rather than in one provider's package because the
 // controller reports it as a distinct condition reason, and a credential

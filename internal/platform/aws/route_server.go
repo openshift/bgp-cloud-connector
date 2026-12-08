@@ -3,6 +3,8 @@ package aws
 import (
 	"context"
 	"fmt"
+	"slices"
+	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
@@ -19,6 +21,7 @@ func (p *Platform) reconcileRouteServerPeers(ctx context.Context, desiredNodes, 
 
 	desiredByAZ := nodeIPsByAZ(desiredNodes)
 	preservedByAZ := nodeIPsByAZ(preservedNodes)
+	var pending []string
 
 	for az, endpointIDs := range p.endpointsByAZ {
 		desiredIPs := desiredByAZ[az]
@@ -79,7 +82,11 @@ func (p *Platform) reconcileRouteServerPeers(ctx context.Context, desiredNodes, 
 			}
 
 			for ip := range desiredIPs {
-				if _, exists := managedIPs[ip]; exists {
+				if peerID, exists := managedIPs[ip]; exists {
+					if deleting[peerID] {
+						logger.Info("route server peer still deleting; replacing it on a later pass", "endpoint", endpointID, "peerIP", ip, "peerID", peerID, "az", az)
+						pending = append(pending, ip+" on "+endpointID)
+					}
 					continue
 				}
 				if peerID, exists := unmanagedIPs[ip]; exists {
@@ -102,6 +109,14 @@ func (p *Platform) reconcileRouteServerPeers(ctx context.Context, desiredNodes, 
 		return err
 	}
 	platform.SetCloudPeersManaged(platform.PlatformAWS, float64(managed))
+
+	if len(pending) > 0 {
+		// Sorted so the message, which ends up in status, is the same on
+		// every pass while the wait lasts.
+		slices.Sort(pending)
+		return fmt.Errorf("%w: %s", platform.ErrPeersPending, strings.Join(pending, ", "))
+	}
+
 	return nil
 }
 
