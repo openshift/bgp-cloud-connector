@@ -100,7 +100,7 @@ Full end-to-end tests running the operator on a ROSA HCP cluster with VPC Route 
 
 | ID | Test Case | Action | Verification |
 |:---|:---|:---|:---|
-| E2E-AWS-02 | Node-to-peer consistency | Record current router nodes and managed peers | Every router node IP has a corresponding Route Server peer; SourceDestCheck=false on all router nodes |
+| E2E-AWS-02 | Router node leaves and rejoins the selector | Remove the router labels from one of at least two router nodes, then put them back | None of its peers is live, each deleting or gone, and the other routers' peers stay; when it returns, every endpoint in its AZ has an available peer for it and SourceDestCheck=false |
 
 ### Self-Healing and Drift Recovery
 
