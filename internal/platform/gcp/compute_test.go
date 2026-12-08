@@ -3,6 +3,7 @@ package gcp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -607,12 +608,15 @@ func TestEnsureCanIPForward_EnablesWhenOff(t *testing.T) {
 	}}
 	c := &computeClient{api: api}
 
-	changed, _, err := c.EnsureCanIPForward(context.Background(), routerNode("worker-a", "10.0.1.4"))
+	changed, known, err := c.EnsureCanIPForward(context.Background(), routerNode("worker-a", "10.0.1.4"))
 	if err != nil {
 		t.Fatalf("EnsureCanIPForward: %v", err)
 	}
 	if !changed {
 		t.Fatalf("reported no change when forwarding was off")
+	}
+	if !known {
+		t.Errorf("known = false after a successful update")
 	}
 	if len(api.updateInstanceCalls) != 1 {
 		t.Fatalf("sent %d instance updates, want 1", len(api.updateInstanceCalls))
@@ -720,8 +724,8 @@ func TestComputeOpDone(t *testing.T) {
 		Status: "DONE",
 		Error:  &compute.OperationError{},
 	})
-	if !done || err == nil {
-		t.Errorf("computeOpDone(DONE with error) = (%v, %v), want (true, non-nil)", done, err)
+	if !done || !errors.Is(err, errOperationFailed) {
+		t.Errorf("computeOpDone(DONE with error) = (%v, %v), want (true, errOperationFailed)", done, err)
 	}
 }
 
