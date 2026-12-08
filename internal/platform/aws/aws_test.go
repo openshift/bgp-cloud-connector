@@ -1661,6 +1661,45 @@ func TestReconcileNodes_ReportsPeersPendingBehindDeletingPeer(t *testing.T) {
 	}
 }
 
+// TestReconcileNodes_ReportsPeersPendingBehindUnmanagedDeletingPeer pins that
+// a deleting peer holds its address whoever created it. EC2 refuses a create
+// at an address while a peer there is still deleting ("IncorrectState: Route
+// Server Endpoint has a duplicate Route Server Peer in an invalid state"), so
+// creating beside an untagged one fails the pass and reports the config
+// Degraded for the length of an ordinary delete.
+func TestReconcileNodes_ReportsPeersPendingBehindUnmanagedDeletingPeer(t *testing.T) {
+	mock := managedPeersMock(nil)
+	mock.describePeersFunc = func(_ *ec2.DescribeRouteServerPeersInput) (*ec2.DescribeRouteServerPeersOutput, error) {
+		peer := testManagedPeer("ep-a1", "10.0.1.10")
+		peer.Tags = nil
+		peer.State = ec2types.RouteServerPeerStateDeleting
+
+		return &ec2.DescribeRouteServerPeersOutput{RouteServerPeers: []ec2types.RouteServerPeer{peer}}, nil
+	}
+	p := &Platform{
+		ec2Client:     mock,
+		endpointsByAZ: map[string][]string{"us-east-1a": {"ep-a1"}},
+		localASN:      65001,
+		clusterID:     "test-cluster",
+	}
+	nodes := []platform.RouterNode{
+		{Name: "node-a", PrivateIP: "10.0.1.10", Zone: "us-east-1a", ProviderID: "aws:///us-east-1a/i-a"},
+	}
+
+	err := p.ReconcileNodes(context.Background(), nodes)
+	if !errors.Is(err, platform.ErrPeersPending) {
+		t.Fatalf("ReconcileNodes returned %v, want platform.ErrPeersPending while an untagged peer at the address is deleting", err)
+	}
+
+	if !strings.Contains(err.Error(), "10.0.1.10 on ep-a1") {
+		t.Errorf("error %q does not name 10.0.1.10 on ep-a1", err)
+	}
+
+	if len(mock.createPeerCalls) != 0 {
+		t.Errorf("created %d peers beside a deleting one, want none", len(mock.createPeerCalls))
+	}
+}
+
 // TestReconcileNodes_FailureIsNotReportedAsPeersPending pins that a real
 // failure in the same pass is not hidden behind the wait. The controller
 // waits out ErrPeersPending without reporting a fault, so returning it

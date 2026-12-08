@@ -65,20 +65,23 @@ func (p *Platform) reconcileRouteServerPeers(ctx context.Context, desiredNodes, 
 				return fmt.Errorf("listing all peers for endpoint %s: %w", endpointID, err)
 			}
 			unmanagedIPs := make(map[string]string, len(allPeers))
+			unmanagedDeleting := make(map[string]bool)
 			for _, peer := range allPeers {
-				if peer.PeerAddress == nil || peer.RouteServerPeerId == nil {
-					continue
-				}
-				// Adopting a peer that is on its way out, or gone, would tag
-				// something that is about to stop existing and leave the node
-				// with no peer at all.
-				if isDeleting(peer) || isDeleted(peer) {
+				if peer.PeerAddress == nil || peer.RouteServerPeerId == nil || isDeleted(peer) {
 					continue
 				}
 				ip := *peer.PeerAddress
-				if _, managed := managedIPs[ip]; !managed {
-					unmanagedIPs[ip] = *peer.RouteServerPeerId
+				if _, managed := managedIPs[ip]; managed {
+					continue
 				}
+				// Adopting a peer that is on its way out would tag something
+				// that is about to stop existing, and EC2 refuses a new peer
+				// at its address until it is gone, so it holds the address.
+				if isDeleting(peer) {
+					unmanagedDeleting[ip] = true
+					continue
+				}
+				unmanagedIPs[ip] = *peer.RouteServerPeerId
 			}
 
 			for ip := range desiredIPs {
@@ -87,6 +90,11 @@ func (p *Platform) reconcileRouteServerPeers(ctx context.Context, desiredNodes, 
 						logger.Info("route server peer still deleting; replacing it on a later pass", "endpoint", endpointID, "peerIP", ip, "peerID", peerID, "az", az)
 						pending = append(pending, ip+" on "+endpointID)
 					}
+					continue
+				}
+				if unmanagedDeleting[ip] {
+					logger.Info("unmanaged route server peer still deleting; creating a peer on a later pass", "endpoint", endpointID, "peerIP", ip, "az", az)
+					pending = append(pending, ip+" on "+endpointID)
 					continue
 				}
 				if peerID, exists := unmanagedIPs[ip]; exists {
