@@ -1,11 +1,17 @@
 package gcp
 
 import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"regexp"
 	"strings"
 	"testing"
 
 	"google.golang.org/api/compute/v1"
+	"google.golang.org/api/option"
 )
 
 func nodes(ips ...string) []RouterNode {
@@ -84,6 +90,21 @@ func TestMergePeers_LeavesOtherClustersAlone(t *testing.T) {
 	}
 	if len(merged) != len(foreign)+len(ours) {
 		t.Errorf("merged %d peers, want %d", len(merged), len(foreign)+len(ours))
+	}
+}
+
+func TestExistingPeersForNodes_PreservesOnlyManagedMatches(t *testing.T) {
+	managed := desiredPeers("cluster", nodes("10.0.1.4", "10.0.1.5"), topology(), 65001)
+	foreign := desiredPeers("other", nodes("10.0.1.4"), topology(), 65001)
+	preserved := existingPeersForNodes(append(managed, foreign...), nodes("10.0.1.4"), "cluster")
+
+	if len(preserved) != 2 {
+		t.Fatalf("preserved %d peers, want the managed pair for one node", len(preserved))
+	}
+	for _, peer := range preserved {
+		if peer.PeerIpAddress != "10.0.1.4" || !isOurPeer(peer.Name, "cluster") {
+			t.Errorf("preserved unexpected peer %+v", peer)
+		}
 	}
 }
 
@@ -226,5 +247,194 @@ func TestPeerName_DistinguishesAddresses(t *testing.T) {
 			t.Errorf("%q and %q both produce peer name %q", other, address, name)
 		}
 		seen[name] = address
+	}
+}
+
+// fakeComputeServer answers the calls EnsureCanIPForward makes: the instance
+// read, the update, and the operation poll that decides what is known about
+// the result. The instance always starts with the flag off, so every test
+// reaches the update, and it is the update and the poll the tests vary.
+func fakeComputeServer(t *testing.T, update, poll func(http.ResponseWriter)) *httptest.Server {
+	t.Helper()
+	if update == nil {
+		update = func(w http.ResponseWriter) {
+			_, _ = w.Write([]byte(`{"name":"op-1","status":"PENDING"}`))
+		}
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/instances/victim"):
+			_, _ = w.Write([]byte(`{"name":"victim","canIpForward":false}`))
+		case r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/instances/"):
+			update(w)
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/operations/"):
+			if poll == nil {
+				t.Errorf("the operation was polled although the update did not start: %s", r.URL.Path)
+				return
+			}
+			poll(w)
+		default:
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func fakeComputeClient(t *testing.T, srv *httptest.Server) *computeClient {
+	t.Helper()
+	svc, err := compute.NewService(context.Background(),
+		option.WithEndpoint(srv.URL), option.WithoutAuthentication())
+	if err != nil {
+		t.Fatalf("building the client: %v", err)
+	}
+	return &computeClient{svc: svc, project: "proj", region: "us-east1",
+		inst: svc.Instances, routers: svc.Routers}
+}
+
+func forwardingVictim() RouterNode {
+	return RouterNode{Name: "victim", Zone: "us-east1-b"}
+}
+
+// TestEnsureCanIPForward_UnobservedOperationIsUnknown pins the rule the AWS
+// suite already follows: only a failure to set the flag may cost a node its
+// peers. A poll the API refused to answer says nothing about whether the
+// update was applied, so the node must come back unknown -- reported with
+// known=false -- and keep them, not be treated as a confirmed failure.
+func TestEnsureCanIPForward_UnobservedOperationIsUnknown(t *testing.T) {
+	srv := fakeComputeServer(t, nil, func(w http.ResponseWriter) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":{"code":500,"message":"backend error"}}`))
+	})
+
+	_, known, err := fakeComputeClient(t, srv).EnsureCanIPForward(context.Background(), forwardingVictim())
+	if err == nil {
+		t.Fatal("want the poll failure returned")
+	}
+	if known {
+		t.Error("known = true: an unobserved operation would remove the node's peers although the update may have been applied")
+	}
+}
+
+// TestEnsureCanIPForward_FailedOperationIsKnown covers the other side of the
+// distinction: an operation that ran and failed left the flag off for sure,
+// so the node is known unsafe and its peers are removed.
+func TestEnsureCanIPForward_FailedOperationIsKnown(t *testing.T) {
+	srv := fakeComputeServer(t, nil, func(w http.ResponseWriter) {
+		_, _ = w.Write([]byte(`{"name":"op-1","status":"DONE","error":{"errors":[{"code":"OPERATION_FAILED"}]}}`))
+	})
+
+	_, known, err := fakeComputeClient(t, srv).EnsureCanIPForward(context.Background(), forwardingVictim())
+	if err == nil {
+		t.Fatal("want the operation failure returned")
+	}
+	if !known {
+		t.Error("known = false: an operation that completed with an error left the flag off")
+	}
+}
+
+// TestEnsureCanIPForward_RefusedUpdateIsKnown covers the failure the E2E
+// injects: Compute refusing the update itself. The instance was just read
+// with the flag off and the refusal leaves it off, so the node is known
+// unsafe.
+func TestEnsureCanIPForward_RefusedUpdateIsKnown(t *testing.T) {
+	srv := fakeComputeServer(t, func(w http.ResponseWriter) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"error":{"code":403,"message":"Permission denied on resource"}}`))
+	}, nil)
+
+	_, known, err := fakeComputeClient(t, srv).EnsureCanIPForward(context.Background(), forwardingVictim())
+	if err == nil {
+		t.Fatal("want the update refusal returned")
+	}
+	if !known {
+		t.Error("known = false: a refused update leaves the flag off")
+	}
+}
+
+// fakeRouterServer answers the calls ReconcilePeers makes against a Cloud
+// Router that holds only the peers named, and records the body of the patch
+// it is given.
+func fakeRouterServer(t *testing.T, peers []*compute.RouterBgpPeer) (*httptest.Server, *[]byte) {
+	t.Helper()
+	var patch []byte
+	router, err := json.Marshal(&compute.Router{BgpPeers: peers, ForceSendFields: []string{"BgpPeers"}})
+	if err != nil {
+		t.Fatalf("encoding the router: %v", err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/routers/router"):
+			_, _ = w.Write(router)
+		case r.Method == http.MethodPatch && strings.HasSuffix(r.URL.Path, "/routers/router"):
+			var err error
+			if patch, err = io.ReadAll(r.Body); err != nil {
+				t.Errorf("reading the patch: %v", err)
+			}
+			_, _ = w.Write([]byte(`{"name":"op-1","status":"DONE"}`))
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/operations/"):
+			_, _ = w.Write([]byte(`{"name":"op-1","status":"DONE"}`))
+		default:
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &patch
+}
+
+// TestReconcilePeers_EmptyListRemovesLastManagedPeers pins the patch the
+// all-failed case sends. Every speaker excluded and no foreign peers to keep
+// is the one reconcile that must remove the router's last managed peers, and
+// a merge patch only does that if the empty list is in the request at all:
+// the SDK omits it unless it is forced, and GCP then changes nothing while
+// the reconcile reports success.
+func TestReconcilePeers_EmptyListRemovesLastManagedPeers(t *testing.T) {
+	ours := desiredPeers("cluster", nodes("10.0.1.4"), topology(), 65001)
+	srv, patch := fakeRouterServer(t, ours)
+
+	changed, managedPeers, err := fakeComputeClient(t, srv).ReconcilePeers(
+		context.Background(), "router", "cluster", nil, nil, topology(), 65001)
+	if err != nil {
+		t.Fatalf("ReconcilePeers: %v", err)
+	}
+	if !changed {
+		t.Fatal("changed = false: removing the last managed peers is a change")
+	}
+	if managedPeers != 0 {
+		t.Errorf("managedPeers = %d, want 0: no peers of ours remain", managedPeers)
+	}
+
+	var sent compute.Router
+	if err := json.Unmarshal(*patch, &sent); err != nil {
+		t.Fatalf("decoding the patch %s: %v", *patch, err)
+	}
+	if sent.BgpPeers == nil {
+		t.Errorf("patch %s carries no bgpPeers field: GCP would leave %d managed peers in place",
+			*patch, len(ours))
+	}
+	if len(sent.BgpPeers) != 0 {
+		t.Errorf("patch %s carries %d peers, want none", *patch, len(sent.BgpPeers))
+	}
+}
+
+// TestReconcilePeers_ManagedCountIncludesPreserved pins the count the gauge
+// is fed: an unreadable speaker's existing pair stays on the router, so it
+// stays in the count, and the gauge does not report half the sessions that
+// exist.
+func TestReconcilePeers_ManagedCountIncludesPreserved(t *testing.T) {
+	preserved := nodes("10.0.1.4")
+	ours := desiredPeers("cluster", preserved, topology(), 65001)
+	srv, _ := fakeRouterServer(t, ours)
+
+	changed, managedPeers, err := fakeComputeClient(t, srv).ReconcilePeers(
+		context.Background(), "router", "cluster", nil, preserved, topology(), 65001)
+	if err != nil {
+		t.Fatalf("ReconcilePeers: %v", err)
+	}
+	if changed {
+		t.Error("changed = true: preserving an existing pair changes nothing")
+	}
+	if managedPeers != len(ours) {
+		t.Errorf("managedPeers = %d, want %d: the preserved pair is still managed", managedPeers, len(ours))
 	}
 }
