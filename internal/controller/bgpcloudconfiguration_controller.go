@@ -298,14 +298,17 @@ func (r *BGPCloudConfigurationReconciler) Reconcile(ctx context.Context, req ctr
 		networkingapi.ConditionCloudEndpointsDiscovered,
 	)
 	haveCachedPlan := len(previousPeerGroups) > 0
-	cloudReconcileFailed := false
+	// The last cloud pass failed, or is waiting on a peer: either way it did
+	// not finish, and nothing else may make the next one due.
+	cloudPassUnfinished := false
 	if condition := meta.FindStatusCondition(baselineStatus.Conditions, networkingapi.ConditionCloudResourcesReconciled); condition != nil {
-		cloudReconcileFailed = condition.Status == metav1.ConditionFalse && condition.Reason == ReasonCloudReconcileFailed
+		cloudPassUnfinished = condition.Status == metav1.ConditionFalse &&
+			(condition.Reason == ReasonCloudReconcileFailed || condition.Reason == ReasonPeersPending)
 	}
 	cloudReconcileDue := specChanged || !endpointsKnown || !haveCachedPlan ||
 		readyCloudResourcesDue(config) ||
 		(cloudNodeMetadata && baselineStatus.LastCloudReconciledInventoryHash != inventoryHash) ||
-		cloudReconcileFailed
+		cloudPassUnfinished
 	// Refresh health from the last known peering plan before cloud discovery.
 	// This keeps the health snapshot independent from provider errors and from
 	// the cloud reconciliation deadline.
@@ -457,6 +460,14 @@ func (r *BGPCloudConfigurationReconciler) Reconcile(ctx context.Context, req ctr
 
 		if peersPending {
 			log.Info("a route server peer is waiting for an earlier one to finish deleting, requeueing")
+
+			meta.SetStatusCondition(&config.Status.Conditions, metav1.Condition{
+				Type:               networkingapi.ConditionCloudResourcesReconciled,
+				Status:             metav1.ConditionFalse,
+				Reason:             ReasonPeersPending,
+				Message:            truncateConditionMessage(capitalise(err.Error())),
+				ObservedGeneration: config.Generation,
+			})
 		} else {
 			now := metav1.Now()
 			config.Status.LastCloudReconcileTime = &now

@@ -598,6 +598,87 @@ func TestConfigReconcile_RetriesCloudPassWhilePeersPending(t *testing.T) {
 	}
 }
 
+// reconcilePeersPending runs one pass of config against a platform that
+// reports a peer waiting on a deleting one, and returns the stored config.
+func reconcilePeersPending(t *testing.T, config *networkingapi.BGPCloudConfiguration) *networkingapi.BGPCloudConfiguration {
+	t.Helper()
+	config.Finalizers = []string{ConfigFinalizerName}
+	node := newRouterNode("node-1", "10.0.1.10", "us-east-1a", "aws:///us-east-1a/i-001")
+	mock := &mockPlatform{reconcileNodesErr: fmt.Errorf("reconciling route server peers: %w: 10.0.1.10 on ep-a1",
+		platform.ErrPeersPending)}
+	scheme := configTestScheme()
+	objects := append([]client.Object{config, newEmptyNetwork(), node}, newRunningFRRCluster()...)
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(objects...).
+		WithStatusSubresource(config).
+		Build()
+	r := &BGPCloudConfigurationReconciler{
+		Client: c, Scheme: scheme,
+		PlatformBuilder: func(context.Context, client.Client, *networkingapi.BGPCloudConfiguration) (platform.CloudPlatform, error) {
+			return mock, nil
+		},
+	}
+
+	if _, err := r.Reconcile(context.Background(), reconcile.Request{NamespacedName: types.NamespacedName{Name: config.Name}}); err != nil {
+		t.Fatalf("reconcile returned %v; a pending peer is not an error", err)
+	}
+
+	stored := &networkingapi.BGPCloudConfiguration{}
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(config), stored); err != nil {
+		t.Fatal(err)
+	}
+
+	return stored
+}
+
+// TestConfigReconcile_ReportsPeersPendingWithoutLeavingReady pins what a
+// pending peer looks like in status: the cloud resources are not reported
+// reconciled, and the message names what is being waited for, but the
+// phase stays Ready. Every BGPRouting waits for the config to be Ready, so
+// a phase change here would take them all out for the length of the wait.
+func TestConfigReconcile_ReportsPeersPendingWithoutLeavingReady(t *testing.T) {
+	stored := reconcilePeersPending(t, newTestBGPCloudConfigurationWithAWS())
+
+	if stored.Status.Phase != networkingapi.PhaseReady {
+		t.Errorf("phase is %s, want Ready while a peer is pending", stored.Status.Phase)
+	}
+
+	cond := meta.FindStatusCondition(stored.Status.Conditions, networkingapi.ConditionCloudResourcesReconciled)
+	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != ReasonPeersPending {
+		t.Fatalf("CloudResourcesReconciled = %+v, want False/PeersPending", cond)
+	}
+
+	if !strings.Contains(cond.Message, "10.0.1.10 on ep-a1") {
+		t.Errorf("message %q does not say which peer is pending", cond.Message)
+	}
+}
+
+// TestConfigReconcile_LongPeersPendingIsNotDegraded pins that a wait is
+// reported only as a wait, however long it lasts. The condition names the
+// peer and is False for as long as the wait goes on; the config is not
+// Degraded, so the BGPRoutings stay Ready.
+func TestConfigReconcile_LongPeersPendingIsNotDegraded(t *testing.T) {
+	config := newTestBGPCloudConfigurationWithAWS()
+	config.Status.Conditions = []metav1.Condition{{
+		Type:               networkingapi.ConditionCloudResourcesReconciled,
+		Status:             metav1.ConditionFalse,
+		Reason:             ReasonPeersPending,
+		Message:            "waiting since two hours ago",
+		LastTransitionTime: metav1.NewTime(time.Now().Add(-2 * time.Hour)),
+	}}
+
+	stored := reconcilePeersPending(t, config)
+
+	if stored.Status.Phase != networkingapi.PhaseReady {
+		t.Errorf("phase is %s, want Ready after two hours of PeersPending", stored.Status.Phase)
+	}
+
+	cond := meta.FindStatusCondition(stored.Status.Conditions, networkingapi.ConditionCloudResourcesReconciled)
+	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != ReasonPeersPending {
+		t.Errorf("CloudResourcesReconciled = %+v, want False/PeersPending so the wait is still named", cond)
+	}
+}
+
 // newPeersPendingHarness builds a reconciler over config and nodes whose
 // platform reports a peer waiting on a deleting one until mock's error is
 // changed, and returns a function that runs one pass and the stored config.
@@ -640,6 +721,41 @@ func newPeersPendingHarness(t *testing.T, config *networkingapi.BGPCloudConfigur
 	return mock, c, reconcileOnce
 }
 
+// TestConfigReconcile_RetriesAPendingPassThatWasNotDueForItsInventory pins
+// that a pending pass is retried on the cloud whatever made it due. Here a
+// spec change brought the cloud step round with the inventory already
+// recorded and recently, so nothing but the pending peer makes the retry
+// due, and without it the node waits for the five-minute resync.
+func TestConfigReconcile_RetriesAPendingPassThatWasNotDueForItsInventory(t *testing.T) {
+	config := newTestBGPCloudConfigurationWithAWS()
+	node := newRouterNode("node-1", "10.0.1.10", "us-east-1a", "aws:///us-east-1a/i-001")
+	mock, c, reconcileOnce := newPeersPendingHarness(t, config, node)
+
+	mock.reconcileNodesErr = nil
+	_, ready := reconcileOnce()
+	if ready.Status.Phase != networkingapi.PhaseReady || mock.reconcileNodesCallCount != 1 {
+		t.Fatalf("initial pass: phase=%s cloud passes=%d", ready.Status.Phase, mock.reconcileNodesCallCount)
+	}
+
+	ready.Spec.BGP.LocalASN++
+	ready.Generation++
+	if err := c.Update(context.Background(), ready); err != nil {
+		t.Fatal(err)
+	}
+
+	mock.reconcileNodesErr = fmt.Errorf("reconciling route server peers: %w: 10.0.1.10 on ep-a1", platform.ErrPeersPending)
+	reconcileOnce()
+	if mock.reconcileNodesCallCount != 2 {
+		t.Fatalf("the spec change did not bring the cloud step round: cloud passes=%d", mock.reconcileNodesCallCount)
+	}
+
+	mock.reconcileNodesErr = nil
+	reconcileOnce()
+	if mock.reconcileNodesCallCount != 3 {
+		t.Errorf("cloud passes=%d, want 3: the pass after a pending one must go back to the cloud", mock.reconcileNodesCallCount)
+	}
+}
+
 // TestConfigReconcile_PendingPeerDoesNotShortenTheDegradedRetry pins that
 // the quick retry for a pending peer applies only while the config is not
 // Degraded. Degraded passes retry every thirty seconds; a pending peer in the
@@ -665,6 +781,32 @@ func TestConfigReconcile_PendingPeerDoesNotShortenTheDegradedRetry(t *testing.T)
 
 	if result.RequeueAfter != 30*time.Second {
 		t.Errorf("requeue after %v, want the Degraded retry of 30s", result.RequeueAfter)
+	}
+}
+
+// TestConfigReconcile_PeersPendingMessageFitsTheCondition pins that a long
+// pending list cannot break the status write. The message names every
+// address and endpoint, the CRD limits a condition message to 32768
+// characters, and the API server rejects the whole update beyond it, so the
+// wait would never be recorded. The fake client does not enforce the limit,
+// so the length is checked directly.
+func TestConfigReconcile_PeersPendingMessageFitsTheCondition(t *testing.T) {
+	const maxConditionMessage = 32768
+	pending := strings.Repeat("10.0.1.10 on rse-0123456789abcdef0, ", 1200)
+	config := newTestBGPCloudConfigurationWithAWS()
+	node := newRouterNode("node-1", "10.0.1.10", "us-east-1a", "aws:///us-east-1a/i-001")
+	mock, _, reconcileOnce := newPeersPendingHarness(t, config, node)
+	mock.reconcileNodesErr = fmt.Errorf("reconciling route server peers: %w: %s", platform.ErrPeersPending, pending)
+
+	_, stored := reconcileOnce()
+
+	cond := meta.FindStatusCondition(stored.Status.Conditions, networkingapi.ConditionCloudResourcesReconciled)
+	if cond == nil || cond.Reason != ReasonPeersPending {
+		t.Fatalf("CloudResourcesReconciled = %+v, want PeersPending", cond)
+	}
+
+	if len(cond.Message) > maxConditionMessage {
+		t.Errorf("message is %d characters, over the CRD limit of %d", len(cond.Message), maxConditionMessage)
 	}
 }
 
