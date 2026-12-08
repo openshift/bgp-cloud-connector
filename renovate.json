@@ -17,6 +17,7 @@
       "matchPackageNames": [
         "registry.access.redhat.com/ubi9/ubi-minimal"
       ],
+      "addLabels": ["allow-automatic-merge"],
       "enabled": true,
       "versioning": "redhat",
       "schedule": [
@@ -33,6 +34,7 @@
       "matchPackageNames": [
         "registry.access.redhat.com/ubi9/go-toolset"
       ],
+      "addLabels": ["allow-automatic-merge"],
       "enabled": true,
       "versioning": "redhat",
       "allowedVersions": "/^1\\.26(\\.|$)/",
