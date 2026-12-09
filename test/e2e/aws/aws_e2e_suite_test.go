@@ -165,6 +165,13 @@ func addUnstructuredTypes(s *runtime.Scheme) {
 		{Group: "k8s.ovn.org", Version: "v1", Kind: "ClusterUserDefinedNetwork"},
 		{Group: "k8s.ovn.org", Version: "v1", Kind: "RouteAdvertisements"},
 		e2e.NetworkOperatorGVK,
+		// The VM workload spec (E2E-AWS-09). Unregistered like the rest:
+		// the repo does not import KubeVirt, it talks to what the CRDs
+		// describe -- which is also how the spec skips where the CRDs
+		// are absent.
+		e2e.VirtualMachineGVK,
+		e2e.VirtualMachineInstanceGVK,
+		e2e.CustomResourceDefinitionGVK,
 	} {
 		s.AddKnownTypeWithName(gvk, &unstructured.Unstructured{})
 		s.AddKnownTypeWithName(gvk.GroupVersion().WithKind(gvk.Kind+"List"), &unstructured.UnstructuredList{})

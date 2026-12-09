@@ -64,6 +64,7 @@ internal/
 test/e2e/
   e2e_suite_test.go                    ← shared suite setup (k8s client, profile loading)
   e2e_test.go                          ← shared E2E tests (BGP session verification, drift recovery)
+  vm.go                                ← VM helpers (skip gate, VM on the CUDN, /clientip in the guest)
   aws/
     aws_e2e_suite_test.go              ← AWS suite setup (k8s client + EC2 client + discovery)
     aws_e2e_test.go                    ← AWS E2E (requires AWS credential configured)
