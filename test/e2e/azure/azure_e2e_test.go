@@ -771,13 +771,15 @@ func routerLeavesAndRejoins(ctx context.Context) {
 	}
 
 	By("removing the router labels from " + victim.Name)
-	unlabelRouterNode(ctx, victim.Name)
 	// Put back whatever happens below, so a failure here leaves
 	// the cluster as the cleanup spec and the next run expect to
-	// find it rather than one node short.
+	// find it rather than one node short. Registered before the
+	// unlabel, which can fail after the API has applied it;
+	// relabelling a node that kept its labels is a no-op.
 	DeferCleanup(func(ctx context.Context) {
 		labelRouterNode(ctx, victim.Name)
 	})
+	unlabelRouterNode(ctx, victim.Name)
 	// Nothing asks for a reconcile here. A label is a change
 	// the controller watches, and the configuration requeues
 	// every five minutes besides, so the operator reaches this
