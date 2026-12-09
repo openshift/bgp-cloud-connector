@@ -903,24 +903,35 @@ func formatIncompleteNodesMessage(incomplete []platform.RouterNode, requireCloud
 		}
 		parts = append(parts, n.Name+" (missing "+strings.Join(missing, "/")+")")
 	}
-	return truncateConditionMessage(fmt.Sprintf("%d selected node(s) incomplete: %s", len(incomplete), strings.Join(parts, "; ")))
+	return fmt.Sprintf("%d selected node(s) incomplete: %s", len(incomplete), strings.Join(parts, "; "))
 }
+
+// maxConditionMessage is the API's limit on a condition message, in bytes.
+const maxConditionMessage = 32768
 
 // truncateConditionMessage keeps a message inside the 32768-byte limit the API
 // server enforces on condition messages. An over-long message fails status
 // validation, which on the deletion path would wedge the finalizer.
 func truncateConditionMessage(msg string) string {
-	const maxConditionMessage = 32768
 	if len(msg) <= maxConditionMessage {
 		return msg
 	}
-	// Cut back to a rune boundary: a byte-exact cut can split a multi-byte
-	// sequence, and invalid UTF-8 is rejected just as an over-long message is.
-	truncated := msg[:maxConditionMessage]
-	for len(truncated) > 0 && !utf8.ValidString(truncated) {
-		truncated = truncated[:len(truncated)-1]
+	// Invalid UTF-8 is rejected just as an over-long message is. Invalid
+	// bytes become '?' first, so one early in the message cannot stop the
+	// cut short of the limit.
+	msg = strings.ToValidUTF8(msg, "?")
+	if len(msg) <= maxConditionMessage {
+		return msg
 	}
-	return truncated
+
+	// Cut back to the start of the rune the limit falls in: a byte-exact cut
+	// can split a multi-byte sequence.
+	cut := maxConditionMessage
+	for cut > 0 && !utf8.RuneStart(msg[cut]) {
+		cut--
+	}
+
+	return msg[:cut]
 }
 
 // manualNetworkCleanupHint names what is left on Network/cluster when deletion
@@ -1012,11 +1023,11 @@ func (r *BGPCloudConfigurationReconciler) reconcileDelete(ctx context.Context, c
 					Type:   ConditionDeletionBlocked,
 					Status: metav1.ConditionTrue,
 					Reason: ReasonExternalFRRConfigsExist,
-					Message: truncateConditionMessage(fmt.Sprintf(
+					Message: fmt.Sprintf(
 						"%d FRRConfiguration(s) not owned by this BGPCloudConfiguration still consume the Network/cluster FRR patch; "+
 							"deletion is blocked until they are removed: %s. "+
 							"To finish deletion without reverting the patch, remove the %s finalizer.",
-						len(foreign), strings.Join(foreign, ", "), ConfigFinalizerName)),
+						len(foreign), strings.Join(foreign, ", "), ConfigFinalizerName),
 					ObservedGeneration: c.Generation,
 				})
 			}); err != nil {

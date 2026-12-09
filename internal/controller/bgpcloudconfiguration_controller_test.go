@@ -1257,6 +1257,78 @@ func TestConfigReconcile_AWSDiscovery_TransientStillRequeues(t *testing.T) {
 	t.Error("CloudEndpointsDiscovered condition not found")
 }
 
+// TestConfigReconcile_DegradedMessageFitsTheCondition: a failure whose error
+// is longer than the API's 32768-byte condition message limit must still
+// produce a status the API accepts, in the failing condition and in the
+// summary conditions that repeat its message.
+func TestConfigReconcile_DegradedMessageFitsTheCondition(t *testing.T) {
+
+	mock := &mockPlatform{discoverErr: fmt.Errorf("%s", strings.Repeat("ec2: request throttled; ", 2000))}
+	config := newTestBGPCloudConfigurationWithAWS()
+	config.Finalizers = []string{ConfigFinalizerName}
+	s := configTestScheme()
+
+	network := &unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "operator.openshift.io/v1",
+			"kind":       "Network",
+			"metadata":   map[string]interface{}{"name": "cluster"},
+			"spec":       map[string]interface{}{},
+		},
+	}
+	frrNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: FRRNamespace}}
+	frrPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "frr-k8s-pod", Namespace: FRRNamespace, Labels: map[string]string{"app": "frr-k8s"}},
+		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+
+	c := fake.NewClientBuilder().WithScheme(s).
+		WithObjects(config, network, frrNS, frrPod).
+		WithStatusSubresource(config).
+		Build()
+
+	r := &BGPCloudConfigurationReconciler{
+		Client: c, Scheme: s,
+		PlatformBuilder: func(_ context.Context, _ client.Client, _ *networkingapi.BGPCloudConfiguration) (platform.CloudPlatform, error) {
+			return mock, nil
+		},
+	}
+
+	if _, err := r.Reconcile(context.Background(), reconcile.Request{NamespacedName: types.NamespacedName{Name: "cluster"}}); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+
+	updated := &networkingapi.BGPCloudConfiguration{}
+	if err := c.Get(context.Background(), types.NamespacedName{Name: "cluster"}, updated); err != nil {
+		t.Fatalf("getting config: %v", err)
+	}
+
+	if updated.Status.Phase != networkingapi.PhaseDegraded {
+		t.Fatalf("phase is %s, want Degraded", updated.Status.Phase)
+	}
+
+	for _, cond := range updated.Status.Conditions {
+		if len(cond.Message) > maxConditionMessage {
+			t.Errorf("%s message is %d bytes, over the %d-byte limit", cond.Type, len(cond.Message), maxConditionMessage)
+		}
+	}
+
+	cond := meta.FindStatusCondition(updated.Status.Conditions, networkingapi.ConditionCloudEndpointsDiscovered)
+	if cond == nil || cond.Reason != ReasonCloudDiscoveryFailed {
+		t.Fatalf("CloudEndpointsDiscovered = %#v, want reason %s", cond, ReasonCloudDiscoveryFailed)
+	}
+
+	if !strings.Contains(cond.Message, "ec2: request throttled; ec2: request throttled") {
+		t.Errorf("CloudEndpointsDiscovered message lost the failure: %q", cond.Message[:min(len(cond.Message), 200)])
+	}
+
+	// A cut lands at most three bytes short of the limit, backing off to a
+	// rune boundary; anything shorter has lost text it had room for.
+	if len(cond.Message) < maxConditionMessage-3 {
+		t.Errorf("%s message is %d bytes, want it cut at the %d-byte limit", cond.Type, len(cond.Message), maxConditionMessage)
+	}
+}
+
 // Credentials that have been asked for and not yet minted are a wait,
 // not a fault: CCO takes a few seconds, and reporting the operator
 // Degraded in that window sends people looking for a problem that is
