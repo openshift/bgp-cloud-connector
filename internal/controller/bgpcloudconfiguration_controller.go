@@ -461,6 +461,13 @@ func (r *BGPCloudConfigurationReconciler) Reconcile(ctx context.Context, req ctr
 		if peersPending {
 			log.Info("a route server peer is waiting for an earlier one to finish deleting, requeueing")
 
+			// The wait is timed from its own start. A condition already
+			// False for another reason would lend it that reason's
+			// transition time, and the backoff would start late.
+			if cond := meta.FindStatusCondition(config.Status.Conditions, networkingapi.ConditionCloudResourcesReconciled); cond != nil && cond.Reason != ReasonPeersPending {
+				meta.RemoveStatusCondition(&config.Status.Conditions, networkingapi.ConditionCloudResourcesReconciled)
+			}
+
 			meta.SetStatusCondition(&config.Status.Conditions, metav1.Condition{
 				Type:               networkingapi.ConditionCloudResourcesReconciled,
 				Status:             metav1.ConditionFalse,
@@ -493,11 +500,22 @@ func (r *BGPCloudConfigurationReconciler) Reconcile(ctx context.Context, req ctr
 	}
 
 	res, err := r.completeReconcile(ctx, config, *baselineStatus, readyPhase)
-	if err == nil && peersPending && config.Status.Phase != networkingapi.PhaseDegraded &&
-		(res.RequeueAfter == 0 || res.RequeueAfter > 10*time.Second) {
-		res = ctrl.Result{RequeueAfter: 10 * time.Second}
+	if err == nil && peersPending && config.Status.Phase != networkingapi.PhaseDegraded {
+		res.RequeueAfter = min(res.RequeueAfter, peersPendingRetry(config.Status.Conditions))
 	}
 	return r.emitIncompleteIfWritten(config, incompleteEvent, res, err)
+}
+
+// peersPendingRetry is how soon to retry a pass that is waiting for a peer
+// to finish deleting: every ten seconds for the first two minutes of the
+// wait, since EC2 usually finishes within seconds, then every thirty.
+func peersPendingRetry(conds []metav1.Condition) time.Duration {
+	cond := meta.FindStatusCondition(conds, networkingapi.ConditionCloudResourcesReconciled)
+	if time.Since(cond.LastTransitionTime.Time) >= 2*time.Minute {
+		return 30 * time.Second
+	}
+
+	return 10 * time.Second
 }
 
 // emitIncompleteIfWritten emits the deferred inventory warning only after the

@@ -679,6 +679,29 @@ func TestConfigReconcile_LongPeersPendingIsNotDegraded(t *testing.T) {
 	}
 }
 
+// TestConfigReconcile_LongPeersPendingBacksOff pins the retry interval of a
+// wait that has gone on for more than two minutes. A peer EC2 never finishes
+// deleting would otherwise be retried every ten seconds for as long as it
+// stays, each retry a full cloud pass.
+func TestConfigReconcile_LongPeersPendingBacksOff(t *testing.T) {
+	config := newTestBGPCloudConfigurationWithAWS()
+	config.Status.Conditions = []metav1.Condition{{
+		Type:               networkingapi.ConditionCloudResourcesReconciled,
+		Status:             metav1.ConditionFalse,
+		Reason:             ReasonPeersPending,
+		Message:            "waiting since three minutes ago",
+		LastTransitionTime: metav1.NewTime(time.Now().Add(-3 * time.Minute)),
+	}}
+	node := newRouterNode("node-1", "10.0.1.10", "us-east-1a", "aws:///us-east-1a/i-001")
+	_, _, reconcileOnce := newPeersPendingHarness(t, config, node)
+
+	result, _ := reconcileOnce()
+
+	if result.RequeueAfter != 30*time.Second {
+		t.Errorf("requeue after %v, want 30s once a wait is over two minutes old", result.RequeueAfter)
+	}
+}
+
 // newPeersPendingHarness builds a reconciler over config and nodes whose
 // platform reports a peer waiting on a deleting one until mock's error is
 // changed, and returns a function that runs one pass and the stored config.
@@ -2888,4 +2911,27 @@ func reconcileInventory(t *testing.T, r *BGPCloudConfigurationReconciler, c clie
 		t.Fatalf("get config: %v", err)
 	}
 	return meta.FindStatusCondition(got.Status.Conditions, networkingapi.ConditionCompleteNodeInventory)
+}
+
+// TestConfigReconcile_PeersPendingAfterAnotherFailureRetriesPromptly checks
+// that a wait is timed from its own start. CloudResourcesReconciled was
+// already False for another reason four minutes ago; the first pass of the
+// wait must still retry within ten seconds.
+func TestConfigReconcile_PeersPendingAfterAnotherFailureRetriesPromptly(t *testing.T) {
+	config := newTestBGPCloudConfigurationWithAWS()
+	config.Status.Conditions = []metav1.Condition{{
+		Type:               networkingapi.ConditionCloudResourcesReconciled,
+		Status:             metav1.ConditionFalse,
+		Reason:             ReasonCloudReconcileFailed,
+		Message:            "failed four minutes ago",
+		LastTransitionTime: metav1.NewTime(time.Now().Add(-4 * time.Minute)),
+	}}
+	node := newRouterNode("node-1", "10.0.1.10", "us-east-1a", "aws:///us-east-1a/i-001")
+	_, _, reconcileOnce := newPeersPendingHarness(t, config, node)
+
+	result, _ := reconcileOnce()
+
+	if result.RequeueAfter != 10*time.Second {
+		t.Errorf("requeue after %v, want 10s on the first pass of a wait", result.RequeueAfter)
+	}
 }

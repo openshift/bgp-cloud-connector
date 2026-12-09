@@ -76,7 +76,8 @@ Phase 5: Reconcile AWS Resources (if spec.aws configured)
   │   never peered. A speaker whose address on an endpoint is held by a peer
   │   that is still deleting, the operator's or not, gets its new peer on a
   │   later pass: the pass is not recorded as done, reports PeersPending and
-  │   requeues within 10 seconds (30 while Degraded).
+  │   requeues every 10 seconds for the first two minutes of the wait, then
+  │   every 30.
   ├── NOTE: forwarding is intentionally never reverted. Removing a node from
   │   the selector, or unsetting forwardingNodeSelector entirely, leaves the
   │   cloud-side forwarding flag enabled. The flag is harmless once set, and
@@ -155,7 +156,7 @@ Both CRs use the same phase enum. `BGPRouting` follows `Pending` → `Configurin
 
 > Phase 2 also uses `FRRNamespaceReady=False` with reason `WaitingForFRR` when the FRR namespace or pods are not yet available. This is **not** `Degraded` — the CR stays in `Configuring` and requeues every 10 seconds.
 
-> Phase 5 reports `CloudResourcesReconciled=False` with reason `PeersPending` while a router node's new peer waits for EC2 to finish deleting a peer at the same address on an endpoint, whether the operator created that peer or not: EC2 refuses a new peer at the address until the old one is gone. The message names each address and endpoint. This is **not** `Degraded`, however long it lasts, and the wait does not change the phase, which stays `Ready`, or `Configuring` while nodes are incomplete; the pass is not recorded as done and requeues every 10 seconds, or 30 while the config is `Degraded` for another reason.
+> Phase 5 reports `CloudResourcesReconciled=False` with reason `PeersPending` while a router node's new peer waits for EC2 to finish deleting a peer at the same address on an endpoint, whether the operator created that peer or not: EC2 refuses a new peer at the address until the old one is gone. The message names each address and endpoint. This is **not** `Degraded`, however long it lasts, and the wait does not change the phase, which stays `Ready`, or `Configuring` while nodes are incomplete; the pass is not recorded as done and requeues every 10 seconds for the first two minutes of the wait, then every 30, and every 30 while the config is `Degraded` for another reason.
 
 See [aws-authentication.md](aws-authentication.md#troubleshooting) for the credential-related conditions in more detail.
 
