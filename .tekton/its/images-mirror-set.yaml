@@ -5,10 +5,11 @@ metadata:
   name: bgp-cloud-connector-mirror-set
 spec:
   imageDigestMirrors:
-    # Mirrors for the FBC v4-22 and v5-0 catalog images
+    # Mirrors for the FBC v4-22, v4-23 and v5-0 catalog images
     - source: registry.redhat.io/bgpcc/bgp-cloud-connector-operator-catalog
       mirrors:
         - quay.io/redhat-user-workloads/bgp-cloud-connector-tenant/bgp-cloud-connector-fbc-v4-22/bgp-cloud-connector-fbc-v4-22
+        - quay.io/redhat-user-workloads/bgp-cloud-connector-tenant/bgp-cloud-connector-fbc-v4-23/bgp-cloud-connector-fbc-v4-23
         - quay.io/redhat-user-workloads/bgp-cloud-connector-tenant/bgp-cloud-connector-fbc-v5-0/bgp-cloud-connector-fbc-v5-0
     # Mirror for the operator bundle
     - source: registry.redhat.io/bgpcc/bgp-cloud-connector-operator-bundle
