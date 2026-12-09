@@ -915,14 +915,30 @@ func routerLeavesAndRejoins(ctx context.Context) {
 			"not every endpoint in %s has an available peer for %s", victimAZ, victimIP)
 	}).WithTimeout(peerSettleTimeout).WithPolling(pollInterval).Should(Succeed())
 
+	// A router has one peer per endpoint in its zone, so a survivor
+	// that lost one of them would keep its address. Its peers are
+	// tracked by ID.
+	before, err := allManagedPeers(ctx)
+	Expect(err).NotTo(HaveOccurred())
+
+	var survivorIDs []string
+	for _, p := range before {
+		if slices.Contains(survivorIPs, aws.ToString(p.PeerAddress)) && p.State != ec2types.RouteServerPeerStateDeleting {
+			survivorIDs = append(survivorIDs, aws.ToString(p.RouteServerPeerId))
+		}
+	}
+	Expect(survivorIDs).NotTo(BeEmpty(), "the other router nodes have no peers to keep")
+
 	By("removing the router labels from " + victim.Name)
-	unlabelRouterNode(ctx, victim.Name)
 	// Put back whatever happens below, so a failure here leaves
 	// the cluster as the later specs expect to find it rather
-	// than one router short.
+	// than one router short. Registered before the unlabel, which
+	// can fail after the API has applied it; relabelling a node
+	// that kept its labels is a no-op.
 	DeferCleanup(func(ctx context.Context) {
 		labelRouterNode(ctx, victim.Name)
 	})
+	unlabelRouterNode(ctx, victim.Name)
 
 	By("waiting for its peers to go, and for the others to stay")
 	Eventually(func(g Gomega) {
@@ -933,6 +949,17 @@ func routerLeavesAndRejoins(ctx context.Context) {
 			"the Route Server still peers %s, which is no longer a router node", victim.Name)
 		for _, ip := range survivorIPs {
 			g.Expect(live).To(HaveKey(ip), "unlabelling one node took the peers for %s with it", ip)
+		}
+
+		state := make(map[string]ec2types.RouteServerPeerState, len(peers))
+		for _, p := range peers {
+			state[aws.ToString(p.RouteServerPeerId)] = p.State
+		}
+
+		for _, id := range survivorIDs {
+			g.Expect(state).To(HaveKey(id), "unlabelling one node removed another node's peer %s", id)
+			g.Expect(state[id]).NotTo(Equal(ec2types.RouteServerPeerStateDeleting),
+				"unlabelling one node is deleting another node's peer %s", id)
 		}
 	}).WithTimeout(reconcileTimeout).WithPolling(pollInterval).Should(Succeed())
 
