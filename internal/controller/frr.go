@@ -35,6 +35,12 @@ import (
 	"github.com/openshift/bgp-cloud-connector/internal/platform"
 )
 
+// IsFRRReady reports whether frr-k8s is deployed: its namespace exists and at
+// least one frr-k8s pod is Running. It does not wait for every pod. frr-k8s is
+// a DaemonSet on every node, so a single node that cannot start its pod would
+// otherwise stop all reconciliation for the cluster, including the peers of
+// router nodes that are healthy. A pod being deleted keeps phase Running
+// until it is gone, so it does not count.
 func IsFRRReady(ctx context.Context, c client.Client) (bool, error) {
 	ns := &corev1.Namespace{}
 	if err := c.Get(ctx, types.NamespacedName{Name: FRRNamespace}, ns); err != nil {
@@ -52,16 +58,12 @@ func IsFRRReady(ctx context.Context, c client.Client) (bool, error) {
 		return false, err
 	}
 
-	if len(pods.Items) == 0 {
-		return false, nil
-	}
-
 	for i := range pods.Items {
-		if pods.Items[i].Status.Phase != corev1.PodRunning {
-			return false, nil
+		if pods.Items[i].Status.Phase == corev1.PodRunning && pods.Items[i].DeletionTimestamp == nil {
+			return true, nil
 		}
 	}
-	return true, nil
+	return false, nil
 }
 
 func EnsureFRRConfigurations(ctx context.Context, c client.Client, config *networkingapi.BGPCloudConfiguration) error {
