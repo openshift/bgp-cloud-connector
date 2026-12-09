@@ -305,6 +305,45 @@ var _ = Describe("Azure E2E", Ordered, func() {
 	})
 
 	// ---------------------------------------------------------------
+	// E2E-AZURE-09: the same, with an frr-k8s pod stuck Pending
+	//
+	// frr-k8s runs on every node, so a node that cannot start its pod
+	// leaves one Pending. That must not stop the operator acting on the
+	// router nodes whose frr-k8s is running.
+	// ---------------------------------------------------------------
+	Context("E2E-AZURE-09: Router node leaves and rejoins while an frr-k8s pod is stuck Pending", func() {
+		It("should still drop and rebuild the router node's peering", func(ctx context.Context) {
+			By("creating an frr-k8s pod that can never be scheduled")
+			// Left behind, it would hold every later spec to the same
+			// condition, and every later run too. Registered before the
+			// create, which can fail after the API has stored the pod;
+			// deleting a pod that is not there is a no-op.
+			DeferCleanup(func(ctx context.Context) {
+				Expect(e2e.DeleteStuckFRRPod(ctx, k8sClient)).To(Succeed())
+			})
+			Expect(e2e.CreateStuckFRRPod(ctx, k8sClient)).To(Succeed())
+
+			By("waiting for the scheduler to report it Unschedulable")
+			Eventually(func() error {
+				return e2e.CheckStuckFRRPodUnschedulable(ctx, k8sClient)
+			}).WithTimeout(time.Minute).WithPolling(5 * time.Second).Should(Succeed())
+
+			routerLeavesAndRejoins(ctx)
+
+			// Had it gone part way through, the operator would have acted
+			// with nothing stuck and this spec would pass for that reason.
+			By("verifying the pod is still there and still Unschedulable")
+			Expect(e2e.CheckStuckFRRPodUnschedulable(ctx, k8sClient)).To(Succeed())
+
+			By("verifying the config still reports FRR ready")
+			cfg := &networkingapi.BGPCloudConfiguration{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: configCR.Name}, cfg)).To(Succeed())
+			Expect(meta.IsStatusConditionTrue(cfg.Status.Conditions, networkingapi.ConditionFRRNamespaceReady)).To(BeTrue(),
+				"FRRNamespaceReady is not True with one frr-k8s pod Pending")
+		})
+	})
+
+	// ---------------------------------------------------------------
 	// E2E-AZURE-06: traffic from outside the cluster
 	//
 	// Before E2E-AZURE-05, which removes everything this needs. The

@@ -237,6 +237,12 @@ var _ = BeforeSuite(func() {
 	// spec removed everything, which is the behaviour it asserts; a
 	// failing run leaves it dirty on purpose; and the next run starts
 	// clean either way.
+	//
+	// A stuck frr-k8s pod a killed E2E-AZURE-09 left behind goes in
+	// either mode: kept, it fails the next E2E-AZURE-09 at its create.
+	By("removing a stuck frr-k8s pod a previous run left behind")
+	Expect(e2e.DeleteStuckFRRPod(context.Background(), k8sClient)).To(Succeed())
+
 	if e2e.ReuseCRs {
 		GinkgoWriter.Println("E2E_REUSE_CRS=1: keeping whatever a previous run left on the cluster")
 		return
