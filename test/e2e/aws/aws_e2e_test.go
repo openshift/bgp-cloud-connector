@@ -408,6 +408,86 @@ var _ = Describe("AWS E2E", Ordered, func() {
 	})
 
 	// ---------------------------------------------------------------
+	// E2E-AWS-09: VM workload on the advertised CUDN
+	//
+	// After E2E-AWS-06, which has already waited for the advertised
+	// route, and before E2E-AWS-07, which starts tampering with
+	// forwarding. E2E-AWS-05 removes everything later. The container is
+	// Ordered, so position decides.
+	//
+	// Runs only where OpenShift Virtualization is installed: the VM
+	// lane's env sets E2E_INSTALL_CNV=1, which hack/ci-e2e-aws-run.sh
+	// turns into hack/install-cnv.sh. Everywhere else this skips in the
+	// BeforeAll, and the rest of the suite carries on without CNV.
+	// ---------------------------------------------------------------
+	Context("E2E-AWS-09: VM workload on the advertised CUDN", func() {
+		BeforeAll(func(ctx context.Context) {
+			if !e2e.KubeVirtInstalled(ctx, k8sClient) {
+				Skip("OpenShift Virtualization is not installed; the VM lane installs it with hack/install-cnv.sh")
+			}
+		})
+
+		It("should reach a VM on a router worker from the client instance's own address", func(ctx context.Context) {
+			namespace := bgpRouting.Spec.Network.Name
+
+			// Registered before the VM exists, so no failure can leave one
+			// behind: E2E-AWS-05 would otherwise delete the network out
+			// from under a running VM that nobody remembered.
+			DeferCleanup(func(ctx context.Context) {
+				By("removing the VM")
+				Eventually(func() error {
+					return e2e.DeleteVM(ctx, k8sClient, namespace)
+				}).WithTimeout(5 * time.Minute).WithPolling(pollInterval).Should(Succeed())
+			})
+
+			By("finding the client instance")
+			instanceID, clientAddress, err := clientInstance(ctx)
+			Expect(err).NotTo(HaveOccurred())
+
+			// A VM is one workload, so unlike the netexec DaemonSet it
+			// cannot cover every worker; pinned to the router nodes
+			// instead, so its replies leave through interfaces that
+			// forward and the test decision is about the VM, not about
+			// which worker the scheduler picked. The label selector is
+			// the config CR's, so the pin follows whatever the profile
+			// says a router node is.
+			By("starting a VM on a router node")
+			Expect(e2e.EnsureVM(ctx, k8sClient, namespace, bgpConfig.Spec.RouterNodeSelector)).To(Succeed())
+			var vmAddress, vmNode string
+			// Roughly a minute under hardware virtualization; many more
+			// under software emulation, which hack/install-cnv.sh falls
+			// back to on workers without /dev/kvm.
+			Eventually(func(g Gomega) {
+				addr, node, addrErr := e2e.VMAddress(ctx, k8sClient, namespace)
+				g.Expect(addrErr).NotTo(HaveOccurred())
+				vmAddress, vmNode = addr, node
+			}).WithTimeout(15 * time.Minute).WithPolling(30 * time.Second).Should(Succeed())
+			GinkgoWriter.Printf("vm %s on %s, address %s\n", e2e.VMName, vmNode, vmAddress)
+
+			// Forwarding read from EC2, not from labels, like
+			// destinations() does: a node the pin selected counts as a
+			// forwarding interface only if the cloud agrees.
+			forwarding, err := interfaceForwards(ctx, vmNode)
+			Expect(err).NotTo(HaveOccurred())
+			dest := e2e.Destination{
+				Node:       vmNode,
+				PodAddress: vmAddress,
+				Forwarding: forwarding,
+			}
+			Expect(dest.Forwarding).To(BeTrue(),
+				"the VM landed on %s, whose interface does not forward; the router node selector %v matched a non-router node",
+				vmNode, bgpConfig.Spec.RouterNodeSelector)
+
+			By(fmt.Sprintf("requesting /clientip from the VM via the client instance at %s", clientAddress))
+			e2e.ProbeAllowingOVNKubeRestart(ctx, k8sClient, []string{vmNode}, 4*time.Minute, 30*time.Second, func(g Gomega) {
+				answers, probeErr := probe(ctx, instanceID, []string{vmAddress})
+				g.Expect(probeErr).NotTo(HaveOccurred())
+				g.Expect(e2e.CheckAnswers([]e2e.Destination{dest}, answers, clientAddress)).To(Succeed())
+			})
+		})
+	})
+
+	// ---------------------------------------------------------------
 	// E2E-AWS-07: forwardingNodeSelector
 	//
 	// After E2E-AWS-06 and before E2E-AWS-05. 05 removes the CRs this

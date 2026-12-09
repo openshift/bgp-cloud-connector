@@ -22,6 +22,7 @@
 #   a client outside the cluster   hack/aws/create-client-instance.sh
 #   label the router nodes         hack/label-router-nodes.sh
 #   describe what was built        hack/aws/write-e2e-profile.sh
+#   install OpenShift Virtualization  E2E_INSTALL_CNV=1 hack/install-cnv.sh
 #   run the suite                  make test-e2e-aws
 #
 # The order is not arbitrary. The operator discovers route servers and
@@ -97,6 +98,15 @@ NON_ROUTER_WORKERS="${NON_ROUTER_WORKERS:-1}" "${here}/label-router-nodes.sh"
 # cannot work here: ours was minted a minute ago.
 profile_dir="${ci_workdir}/e2e-profile"
 "${here}/aws/write-e2e-profile.sh" "${profile_dir}" >/dev/null
+
+# OpenShift Virtualization, for the VM spec in the suite. Only the job
+# whose env sets E2E_INSTALL_CNV=1 -- the VM lane, whose workers are
+# metal -- runs this. Every other job that calls this entry point skips
+# it, and the suite's VM spec skips in turn, because KubeVirt is not
+# there to make its CRDs discoverable.
+if [[ "${E2E_INSTALL_CNV:-}" == "1" ]]; then
+    "${here}/install-cnv.sh"
+fi
 
 info "--- e2e suite ---"
 suite_rc=0

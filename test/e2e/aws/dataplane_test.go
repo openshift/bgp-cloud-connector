@@ -29,6 +29,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	awsplatform "github.com/openshift/bgp-cloud-connector/internal/platform/aws"
 	e2e "github.com/openshift/bgp-cloud-connector/test/e2e"
@@ -107,6 +109,32 @@ func destinations(ctx context.Context, namespace string) ([]e2e.Destination, err
 		})
 	}
 	return out, nil
+}
+
+// interfaceForwards reports whether one worker's EC2 interface forwards
+// traffic whose source is not its own address -- source/destination
+// checking switched off on its primary ENI. Read from the cloud rather
+// than from labels, as everywhere else: a node that left the router set
+// keeps whatever interface setting it was given, so the label the
+// scheduler matched is not the fact the reply path depends on.
+func interfaceForwards(ctx context.Context, nodeName string) (bool, error) {
+	node := &corev1.Node{}
+	if err := k8sClient.Get(ctx, types.NamespacedName{Name: nodeName}, node); err != nil {
+		return false, err
+	}
+	instanceID, _, err := awsplatform.ParseProviderID(node.Spec.ProviderID)
+	if err != nil {
+		return false, fmt.Errorf("node %s: %w", nodeName, err)
+	}
+	inst, err := describeInstance(ctx, instanceID)
+	if err != nil {
+		return false, fmt.Errorf("reading the instance behind %s: %w", nodeName, err)
+	}
+	eni := primaryENI(inst)
+	if eni == nil {
+		return false, fmt.Errorf("no primary interface on the instance behind %s", nodeName)
+	}
+	return !aws.ToBool(eni.SourceDestCheck), nil
 }
 
 // probe has the client instance request /clientip from every address
