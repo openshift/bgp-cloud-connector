@@ -549,11 +549,31 @@ func (r *BGPCloudConfigurationReconciler) completeReconcile(
 	}
 
 	if err := r.patchConfigStatus(ctx, config, baselineStatus, func(c *networkingapi.BGPCloudConfiguration) {
-		if readyPhase {
+		cloud := meta.FindStatusCondition(c.Status.Conditions, networkingapi.ConditionCloudResourcesReconciled)
+		switch {
+		case readyPhase && cloud != nil && cloud.Reason == ReasonPeersPending:
+			// A peer waiting on a deleting one leaves the phase Ready, so
+			// the wait is shown in Progressing. Each condition is set once,
+			// in its final form: setting Progressing False and then True
+			// would move its transition time on every pass, and the status
+			// write would start the next pass.
+			c.Status.Phase = networkingapi.PhaseReady
+			for _, cond := range []metav1.Condition{
+				{
+					Type: ConditionAvailable, Status: metav1.ConditionTrue, Reason: ReasonAsExpected,
+					Message: "BGP infrastructure is configured; waiting for the cloud to finish deleting a peer",
+				},
+				{Type: ConditionProgressing, Status: metav1.ConditionTrue, Reason: ReasonPeersPending, Message: cloud.Message},
+				{Type: ConditionDegraded, Status: metav1.ConditionFalse, Reason: ReasonAsExpected},
+			} {
+				cond.ObservedGeneration = c.Generation
+				meta.SetStatusCondition(&c.Status.Conditions, cond)
+			}
+		case readyPhase:
 			setSummaryConditions(&c.Status.Phase, &c.Status.Conditions, c.Generation,
 				networkingapi.PhaseReady, ReasonAsExpected,
 				"BGP infrastructure is configured and all router nodes are complete")
-		} else {
+		default:
 			setSummaryConditions(&c.Status.Phase, &c.Status.Conditions, c.Generation,
 				networkingapi.PhaseConfiguring, ReasonNodesIncomplete,
 				"Waiting for all selected router nodes to report IP, zone and providerID")

@@ -653,6 +653,40 @@ func TestConfigReconcile_ReportsPeersPendingWithoutLeavingReady(t *testing.T) {
 	}
 }
 
+// TestConfigReconcile_PeersPendingShowsInProgressing pins the summary
+// conditions during a wait. The phase stays Ready, so Available stays True,
+// but Progressing says what is being waited for, and goes back to AsExpected
+// once the wait is over.
+func TestConfigReconcile_PeersPendingShowsInProgressing(t *testing.T) {
+	config := newTestBGPCloudConfigurationWithAWS()
+	node := newRouterNode("node-1", "10.0.1.10", "us-east-1a", "aws:///us-east-1a/i-001")
+	mock, _, reconcileOnce := newPeersPendingHarness(t, config, node)
+
+	_, stored := reconcileOnce()
+
+	available := meta.FindStatusCondition(stored.Status.Conditions, ConditionAvailable)
+	if available == nil || available.Status != metav1.ConditionTrue {
+		t.Errorf("Available = %+v, want True while a peer is pending", available)
+	}
+
+	progressing := meta.FindStatusCondition(stored.Status.Conditions, ConditionProgressing)
+	if progressing == nil || progressing.Status != metav1.ConditionTrue || progressing.Reason != ReasonPeersPending {
+		t.Fatalf("Progressing = %+v, want True/PeersPending", progressing)
+	}
+
+	if !strings.Contains(progressing.Message, "10.0.1.10 on ep-a1") {
+		t.Errorf("Progressing message %q does not say which peer is pending", progressing.Message)
+	}
+
+	mock.reconcileNodesErr = nil
+	_, stored = reconcileOnce()
+
+	progressing = meta.FindStatusCondition(stored.Status.Conditions, ConditionProgressing)
+	if progressing == nil || progressing.Status != metav1.ConditionFalse || progressing.Reason != ReasonAsExpected {
+		t.Errorf("Progressing = %+v, want False/AsExpected once the wait is over", progressing)
+	}
+}
+
 // TestConfigReconcile_LongPeersPendingIsNotDegraded pins that a wait is
 // reported only as a wait, however long it lasts. The condition names the
 // peer and is False for as long as the wait goes on; the config is not
@@ -2933,5 +2967,23 @@ func TestConfigReconcile_PeersPendingAfterAnotherFailureRetriesPromptly(t *testi
 
 	if result.RequeueAfter != 10*time.Second {
 		t.Errorf("requeue after %v, want 10s on the first pass of a wait", result.RequeueAfter)
+	}
+}
+
+// TestConfigReconcile_SteadyPeersPendingWritesNoStatus checks that a wait
+// which has not changed leaves status alone. The controller watches its own
+// config, so a status write on every pass would start the next pass at once
+// and the wait would be polled as fast as the API server answers.
+func TestConfigReconcile_SteadyPeersPendingWritesNoStatus(t *testing.T) {
+	config := newTestBGPCloudConfigurationWithAWS()
+	node := newRouterNode("node-1", "10.0.1.10", "us-east-1a", "aws:///us-east-1a/i-001")
+	_, _, reconcileOnce := newPeersPendingHarness(t, config, node)
+
+	reconcileOnce()
+	_, before := reconcileOnce()
+	_, after := reconcileOnce()
+
+	if after.ResourceVersion != before.ResourceVersion {
+		t.Errorf("resourceVersion %s -> %s: an unchanged wait rewrote status", before.ResourceVersion, after.ResourceVersion)
 	}
 }
