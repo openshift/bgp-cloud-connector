@@ -302,78 +302,7 @@ var _ = Describe("GCP E2E", Ordered, func() {
 	Context("E2E-GCP-04: Router node leaves and rejoins the selector", func() {
 		It("should drop a departing router node from the spoke and the Cloud Router, "+
 			"and restore it when the node returns", func(ctx context.Context) {
-			nodes, err := routerNodes(ctx)
-			Expect(err).NotTo(HaveOccurred())
-			// Below two, taking one away empties the selector, and the
-			// operator reads an empty node list as a selector glitch
-			// rather than a request to release the estate. The spec
-			// would then pass with the operator having done nothing.
-			Expect(len(nodes)).To(BeNumerically(">=", 2),
-				"this spec needs at least two router nodes, so that removing one still leaves a router")
-
-			victim := nodes[0]
-			victimVM, err := gcpplatform.ParseProviderID(victim.Spec.ProviderID)
-			Expect(err).NotTo(HaveOccurred())
-			victimPeers := nodePeerNames(&victim)
-
-			survivorVMs := make([]string, 0, len(nodes)-1)
-			var survivorPeers []string
-			for i := range nodes[1:] {
-				vm, vmErr := gcpplatform.ParseProviderID(nodes[1:][i].Spec.ProviderID)
-				Expect(vmErr).NotTo(HaveOccurred())
-				survivorVMs = append(survivorVMs, vm.Name)
-				survivorPeers = append(survivorPeers, nodePeerNames(&nodes[1:][i])...)
-			}
-
-			By("removing the router labels from " + victim.Name)
-			// Put back whatever happens below, so a failure here leaves
-			// the cluster as the cleanup spec and the next run expect to
-			// find it rather than one node short. Registered before the
-			// unlabel, which can fail after the API has applied it;
-			// relabelling a node that kept its labels is a no-op.
-			DeferCleanup(func(ctx context.Context) {
-				labelRouterNode(ctx, victim.Name)
-			})
-			unlabelRouterNode(ctx, victim.Name)
-
-			By("waiting for its instance and peers to go, and for the others to stay")
-			Eventually(func(g Gomega) {
-				spokes, listErr := hubSpokes(ctx)
-				g.Expect(listErr).NotTo(HaveOccurred())
-				linked := spokeInstanceNames(spokes)
-				g.Expect(linked).NotTo(ContainElement(victimVM.Name),
-					"a spoke still links %s, which is no longer a router node", victim.Name)
-				g.Expect(linked).To(ContainElements(survivorVMs),
-					"unlabelling one node took other instances out of the spokes")
-
-				names, peerErr := managedPeerNames(ctx)
-				g.Expect(peerErr).NotTo(HaveOccurred())
-				for _, peer := range victimPeers {
-					g.Expect(names).NotTo(ContainElement(peer),
-						"the Cloud Router still has peer %s for %s, which is no longer a router node", peer, victim.Name)
-				}
-				g.Expect(names).To(ContainElements(survivorPeers),
-					"unlabelling one node took other nodes' peers with it")
-			}).WithTimeout(reconcileTimeout).WithPolling(pollInterval).Should(Succeed())
-
-			By("putting the router labels back on " + victim.Name)
-			labelRouterNode(ctx, victim.Name)
-
-			By("waiting for its instance and peers to come back")
-			Eventually(func(g Gomega) {
-				spokes, listErr := hubSpokes(ctx)
-				g.Expect(listErr).NotTo(HaveOccurred())
-				g.Expect(spokeInstanceNames(spokes)).To(ContainElement(victimVM.Name),
-					"no spoke links %s again", victim.Name)
-
-				names, peerErr := managedPeerNames(ctx)
-				g.Expect(peerErr).NotTo(HaveOccurred())
-				g.Expect(names).To(ContainElements(victimPeers),
-					"the Cloud Router has not peered %s again", victim.Name)
-			}).WithTimeout(reconcileTimeout).WithPolling(pollInterval).Should(Succeed())
-
-			By("waiting for every router node to be Established again")
-			assertBGPEstablished(ctx)
+			routerLeavesAndRejoins(ctx)
 		})
 	})
 
@@ -830,6 +759,86 @@ func removePeer(ctx context.Context, name string) error {
 		return err
 	}
 	return waitRegionOp(ctx, op)
+}
+
+// routerLeavesAndRejoins takes the router labels off one router node, waits
+// for its instance and peers to go and the others to stay, puts the labels
+// back, and waits for them to return and every router node to be Established.
+// The labels are restored at cleanup whatever happens, so a failure leaves the
+// cluster as the later specs expect to find it.
+func routerLeavesAndRejoins(ctx context.Context) {
+	nodes, err := routerNodes(ctx)
+	Expect(err).NotTo(HaveOccurred())
+	// Below two, taking one away empties the selector, and the
+	// operator reads an empty node list as a selector glitch
+	// rather than a request to release the estate. The spec
+	// would then pass with the operator having done nothing.
+	Expect(len(nodes)).To(BeNumerically(">=", 2),
+		"this spec needs at least two router nodes, so that removing one still leaves a router")
+
+	victim := nodes[0]
+	victimVM, err := gcpplatform.ParseProviderID(victim.Spec.ProviderID)
+	Expect(err).NotTo(HaveOccurred())
+	victimPeers := nodePeerNames(&victim)
+
+	survivorVMs := make([]string, 0, len(nodes)-1)
+	var survivorPeers []string
+	for i := range nodes[1:] {
+		vm, vmErr := gcpplatform.ParseProviderID(nodes[1:][i].Spec.ProviderID)
+		Expect(vmErr).NotTo(HaveOccurred())
+		survivorVMs = append(survivorVMs, vm.Name)
+		survivorPeers = append(survivorPeers, nodePeerNames(&nodes[1:][i])...)
+	}
+
+	By("removing the router labels from " + victim.Name)
+	// Put back whatever happens below, so a failure here leaves
+	// the cluster as the cleanup spec and the next run expect to
+	// find it rather than one node short. Registered before the
+	// unlabel, which can fail after the API has applied it;
+	// relabelling a node that kept its labels is a no-op.
+	DeferCleanup(func(ctx context.Context) {
+		labelRouterNode(ctx, victim.Name)
+	})
+	unlabelRouterNode(ctx, victim.Name)
+
+	By("waiting for its instance and peers to go, and for the others to stay")
+	Eventually(func(g Gomega) {
+		spokes, listErr := hubSpokes(ctx)
+		g.Expect(listErr).NotTo(HaveOccurred())
+		linked := spokeInstanceNames(spokes)
+		g.Expect(linked).NotTo(ContainElement(victimVM.Name),
+			"a spoke still links %s, which is no longer a router node", victim.Name)
+		g.Expect(linked).To(ContainElements(survivorVMs),
+			"unlabelling one node took other instances out of the spokes")
+
+		names, peerErr := managedPeerNames(ctx)
+		g.Expect(peerErr).NotTo(HaveOccurred())
+		for _, peer := range victimPeers {
+			g.Expect(names).NotTo(ContainElement(peer),
+				"the Cloud Router still has peer %s for %s, which is no longer a router node", peer, victim.Name)
+		}
+		g.Expect(names).To(ContainElements(survivorPeers),
+			"unlabelling one node took other nodes' peers with it")
+	}).WithTimeout(reconcileTimeout).WithPolling(pollInterval).Should(Succeed())
+
+	By("putting the router labels back on " + victim.Name)
+	labelRouterNode(ctx, victim.Name)
+
+	By("waiting for its instance and peers to come back")
+	Eventually(func(g Gomega) {
+		spokes, listErr := hubSpokes(ctx)
+		g.Expect(listErr).NotTo(HaveOccurred())
+		g.Expect(spokeInstanceNames(spokes)).To(ContainElement(victimVM.Name),
+			"no spoke links %s again", victim.Name)
+
+		names, peerErr := managedPeerNames(ctx)
+		g.Expect(peerErr).NotTo(HaveOccurred())
+		g.Expect(names).To(ContainElements(victimPeers),
+			"the Cloud Router has not peered %s again", victim.Name)
+	}).WithTimeout(reconcileTimeout).WithPolling(pollInterval).Should(Succeed())
+
+	By("waiting for every router node to be Established again")
+	assertBGPEstablished(ctx)
 }
 
 // labelRouterNode and unlabelRouterNode move one node into and out of
