@@ -46,7 +46,7 @@ var (
 
 	cloudPeersManaged = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "cloud_peers_managed",
-		Help: "Number of BGP peers managed by this operator in the cloud after last successful peer reconcile",
+		Help: "Number of BGP peers managed by this operator in the cloud after last successful peer reconcile. On AWS, peers being deleted or marked failing or failed are not counted",
 	}, []string{"platform"})
 )
 

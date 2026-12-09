@@ -158,7 +158,11 @@ func (p *Platform) countManagedPeers(ctx context.Context, desiredByAZ, preserved
 				return 0, fmt.Errorf("listing managed peers for endpoint %s: %w", endpointID, err)
 			}
 			for _, peer := range peers {
-				if peer.PeerAddress == nil || isDeleted(peer) {
+				// A pending peer counts: the gauge is recounted in the
+				// pass that creates peers, and leaving it out would hold
+				// the gauge low until the next pass. A peer that is
+				// deleting, failing or failed carries no session.
+				if peer.PeerAddress == nil || isDeleting(peer) || isDeleted(peer) || isFailed(peer) {
 					continue
 				}
 				if desiredIPs[*peer.PeerAddress] || preservedIPs[*peer.PeerAddress] {
@@ -272,8 +276,8 @@ func (p *Platform) deletePeer(ctx context.Context, peerID string) error {
 // two states are not the same thing, and treating them alike gets one of the
 // two paths wrong.
 //
-// deleting: still holds its address, so it counts as one already there and no
-// replacement is built beside it, but its delete must not be reissued.
+// deleting: still holds its address, so no replacement is built beside it,
+// but its delete must not be reissued. The peers gauge does not count it.
 //
 // deleted: holds nothing. It must not count as one already there, or a peer
 // removed out from under the operator is never replaced and drift is never
@@ -284,6 +288,12 @@ func isDeleting(peer ec2types.RouteServerPeer) bool {
 
 func isDeleted(peer ec2types.RouteServerPeer) bool {
 	return peer.State == ec2types.RouteServerPeerStateDeleted
+}
+
+// isFailed reports a peer EC2 has marked failing or failed. Reconcile treats
+// it as present and does not replace it; the peers gauge does not count it.
+func isFailed(peer ec2types.RouteServerPeer) bool {
+	return peer.State == ec2types.RouteServerPeerStateFailing || peer.State == ec2types.RouteServerPeerStateFailed
 }
 
 func (p *Platform) deleteAllManagedPeers(ctx context.Context) error {
