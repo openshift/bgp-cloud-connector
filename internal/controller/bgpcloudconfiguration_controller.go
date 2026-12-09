@@ -850,13 +850,22 @@ func truncateConditionMessage(msg string) string {
 	if len(msg) <= maxConditionMessage {
 		return msg
 	}
-	// Cut back to a rune boundary: a byte-exact cut can split a multi-byte
-	// sequence, and invalid UTF-8 is rejected just as an over-long message is.
-	truncated := msg[:maxConditionMessage]
-	for len(truncated) > 0 && !utf8.ValidString(truncated) {
-		truncated = truncated[:len(truncated)-1]
+	// Invalid UTF-8 is rejected just as an over-long message is. Invalid
+	// bytes become '?' first, so one early in the message cannot stop the
+	// cut short of the limit.
+	msg = strings.ToValidUTF8(msg, "?")
+	if len(msg) <= maxConditionMessage {
+		return msg
 	}
-	return truncated
+
+	// Cut back to the start of the rune the limit falls in: a byte-exact cut
+	// can split a multi-byte sequence.
+	cut := maxConditionMessage
+	for cut > 0 && !utf8.RuneStart(msg[cut]) {
+		cut--
+	}
+
+	return msg[:cut]
 }
 
 // manualNetworkCleanupHint names what is left on Network/cluster when deletion
