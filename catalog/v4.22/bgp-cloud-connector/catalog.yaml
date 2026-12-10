@@ -7,19 +7,6 @@ name: bgp-cloud-connector
 schema: olm.package
 ---
 entries:
-- name: bgp-cloud-connector.v1.0.0
-  replaces: bgp-cloud-connector.v0.1.0
-  skipRange: <1.0.0
-- name: bgp-cloud-connector.v0.1.0
-  replaces: bgp-cloud-connector.v0.0.1
-  skipRange: <0.1.0
-- name: bgp-cloud-connector.v0.0.1
-  skipRange: <0.0.1
-name: alpha
-package: bgp-cloud-connector
-schema: olm.channel
----
-entries:
 - name: bgp-cloud-connector.v1.2.0
   replaces: bgp-cloud-connector.v1.1.1
   skipRange: <1.2.0
@@ -830,13 +817,3 @@ relatedImages:
 - image: registry.redhat.io/bgpcc/bgp-cloud-connector-rhel9-operator@sha256:fca2966d8ffa2c4d8d4b71f7c6381242dde9eaf4b25cad64469d6ff154179517
   name: bgp-cloud-connector
 schema: olm.bundle
----
-entries:
-- message: |
-    The alpha channel is deprecated. Please switch to the stable channel to
-    continue receiving updates for bgp-cloud-connector.
-  reference:
-    name: alpha
-    schema: olm.channel
-package: bgp-cloud-connector
-schema: olm.deprecations
