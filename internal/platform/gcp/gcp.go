@@ -28,7 +28,6 @@ type Config struct {
 	NCCHubName      string
 	NCCSpokePrefix  string
 	SiteToSite      bool
-	NestedVirt      bool
 	// LocalASN is the ASN FRR runs with on the router nodes, which is what
 	// Cloud Router peers are configured to expect.
 	LocalASN int64
@@ -169,23 +168,6 @@ func (p *Platform) ReconcileNodes(ctx context.Context, nodes []platform.RouterNo
 	preservedNodes, err := toRouterNodes(platform.Speakers(unknownNodes))
 	if err != nil {
 		return err
-	}
-
-	if p.cfg.NestedVirt {
-		for _, node := range speakerNodes {
-			changed, err := p.compute.EnsureNestedVirtualization(ctx, node)
-			if err != nil {
-				platform.RecordCloudAPIError(platform.PlatformGCP, platform.OpNodeForwarding)
-				// The forwarding failures are joined rather than dropped:
-				// they name the nodes that cannot forward, which is what
-				// the degraded condition is read for.
-				return errors.Join(forwardingErr,
-					fmt.Errorf("enabling nested virtualization on %q: %w", node.Name, err))
-			}
-			if changed {
-				logger.Info("enabled nested virtualization", "instance", node.Name)
-			}
-		}
 	}
 
 	// A VM cannot peer with a Cloud Router until it belongs to a router

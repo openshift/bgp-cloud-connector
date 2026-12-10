@@ -246,7 +246,7 @@ func nodeInternalIP(node *corev1.Node) string {
 }
 
 // instanceFor reads the GCE instance behind a node, which is where
-// canIpForward and nested virtualisation live.
+// canIpForward lives.
 func instanceFor(ctx context.Context, node *corev1.Node) (*compute.Instance, error) {
 	vm, err := gcpplatform.ParseProviderID(node.Spec.ProviderID)
 	if err != nil {

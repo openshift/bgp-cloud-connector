@@ -14,7 +14,6 @@ type recordingCompute struct {
 	topology       *CloudRouterTopology
 	reconcilePeers int
 	canIPForward   int
-	nestedVirt     int
 	clearPeers     int
 	peerNodes      []RouterNode
 	preservedNodes []RouterNode
@@ -39,11 +38,6 @@ func (c *forwardingCompute) EnsureCanIPForward(_ context.Context, node RouterNod
 func (c *recordingCompute) EnsureCanIPForward(context.Context, RouterNode) (bool, bool, error) {
 	c.canIPForward++
 	return false, true, nil
-}
-
-func (c *recordingCompute) EnsureNestedVirtualization(context.Context, RouterNode) (bool, error) {
-	c.nestedVirt++
-	return false, nil
 }
 
 func (c *recordingCompute) GetRouterTopology(context.Context, string) (*CloudRouterTopology, error) {
@@ -141,7 +135,6 @@ func TestReconcileNodes_ForwardingOnlyLeavesPeersAlone(t *testing.T) {
 	compute := &recordingCompute{topology: testTopology()}
 	ncc := &recordingNCC{existing: []string{"cluster-bgp-spoke-0"}}
 	p := testPlatform(compute, ncc)
-	p.cfg.NestedVirt = true
 	nodes := []platform.RouterNode{{
 		Name:           "worker-a",
 		ProviderID:     "gce://openshift-qe/us-east1-b/worker-a",
@@ -155,8 +148,8 @@ func TestReconcileNodes_ForwardingOnlyLeavesPeersAlone(t *testing.T) {
 	if compute.canIPForward != 1 {
 		t.Errorf("EnsureCanIPForward called %d times, want 1", compute.canIPForward)
 	}
-	if compute.nestedVirt != 0 || compute.reconcilePeers != 0 || len(ncc.updated) != 0 || len(ncc.deleted) != 0 {
-		t.Errorf("nestedVirt=%d peers=%d ncc updated=%v deleted=%v, want none", compute.nestedVirt, compute.reconcilePeers, ncc.updated, ncc.deleted)
+	if compute.reconcilePeers != 0 || len(ncc.updated) != 0 || len(ncc.deleted) != 0 {
+		t.Errorf("peers=%d ncc updated=%v deleted=%v, want none", compute.reconcilePeers, ncc.updated, ncc.deleted)
 	}
 }
 

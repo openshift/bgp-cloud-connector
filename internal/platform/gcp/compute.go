@@ -84,30 +84,6 @@ func (c *computeClient) EnsureCanIPForward(ctx context.Context, node RouterNode)
 	return true, true, nil
 }
 
-func (c *computeClient) EnsureNestedVirtualization(ctx context.Context, node RouterNode) (bool, error) {
-	zone := shortZone(node.Zone)
-	inst, err := c.api.GetInstance(ctx, zone, node.Name)
-	if err != nil {
-		return false, err
-	}
-	if inst.AdvancedMachineFeatures != nil && inst.AdvancedMachineFeatures.EnableNestedVirtualization {
-		return false, nil
-	}
-	if inst.AdvancedMachineFeatures == nil {
-		inst.AdvancedMachineFeatures = &compute.AdvancedMachineFeatures{}
-	}
-	inst.AdvancedMachineFeatures.EnableNestedVirtualization = true
-	// GCP rejects REFRESH for this field; API returns 400 requiring RESTART.
-	op, err := c.api.UpdateInstance(ctx, zone, node.Name, inst, "RESTART")
-	if err != nil {
-		return false, err
-	}
-	if err := c.api.WaitZoneOp(ctx, zone, op); err != nil {
-		return false, err
-	}
-	return true, nil
-}
-
 // errOperationFailed reports a compute operation that ran and failed: the
 // change was definitively not made. A failure to read the operation's status
 // is not this error, and leaves what happened unknown.
