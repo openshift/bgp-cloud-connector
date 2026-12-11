@@ -103,7 +103,7 @@ spec:
     type: MultiNamespace
   - supported: false
     type: AllNamespaces
-  maturity: alpha
+  maturity: beta
   minKubeVersion: 1.31.0
   provider:
     name: Red Hat
