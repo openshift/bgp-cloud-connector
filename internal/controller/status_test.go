@@ -20,6 +20,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -296,5 +297,31 @@ func TestPersistNetworkOwnership_RejectsStaleResourceVersion(t *testing.T) {
 	err := r.persistNetworkOwnership(ctx, stale)
 	if !apierrors.IsConflict(err) {
 		t.Fatalf("expected conflict from stale resourceVersion, got %v", err)
+	}
+}
+
+// TestTruncateConditionMessage_KeepsTheTextItHasRoomFor checks that a long
+// message is cut at the limit, give or take one rune, and comes out valid
+// UTF-8. A cloud error can quote a binary response body, so an invalid byte
+// anywhere in the message must not cost the text around it.
+func TestTruncateConditionMessage_KeepsTheTextItHasRoomFor(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		msg  string
+	}{
+		{"invalid byte early", "aws: bad body \xff " + strings.Repeat("x", 50000)},
+		{"rune split at the limit", strings.Repeat("x", maxConditionMessage-1) + "\xc3\xa9" + strings.Repeat("x", 100)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := truncateConditionMessage(tc.msg)
+
+			if len(got) > maxConditionMessage || len(got) < maxConditionMessage-3 {
+				t.Errorf("message is %d bytes, want it cut at the %d-byte limit", len(got), maxConditionMessage)
+			}
+
+			if !utf8.ValidString(got) {
+				t.Errorf("message is not valid UTF-8")
+			}
+		})
 	}
 }

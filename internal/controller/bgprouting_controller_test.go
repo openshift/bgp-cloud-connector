@@ -215,6 +215,85 @@ func TestRoutingReconcile_CUDNFailureMakesRoutingUnavailable(t *testing.T) {
 	}
 }
 
+// TestRoutingReconcile_DegradedMessageFitsTheCondition: a ClusterUDN failure
+// whose message is longer than the API's 32768-byte condition message limit
+// must still produce a BGPRouting status the API accepts.
+func TestRoutingReconcile_DegradedMessageFitsTheCondition(t *testing.T) {
+
+	routing := newTestBGPRouting()
+	routing.Finalizers = []string{RoutingFinalizerName}
+	config := newReadyBGPCloudConfiguration()
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+		Name:   "app1",
+		Labels: map[string]string{LabelPrimaryUDN: "", LabelClusterUDN: "prod"},
+	}}
+
+	s := routingTestScheme()
+	c := fake.NewClientBuilder().WithScheme(s).
+		WithObjects(routing, config, ns).
+		WithStatusSubresource(routing, config).
+		Build()
+	if err := EnsureClusterUDN(context.Background(), c, routing); err != nil {
+		t.Fatalf("ensure CUDN: %v", err)
+	}
+
+	cudn := &unstructured.Unstructured{}
+	cudn.SetGroupVersionKind(ClusterUDNGVK)
+	if err := c.Get(context.Background(), types.NamespacedName{Name: ClusterUDNNamePrefix + "prod"}, cudn); err != nil {
+		t.Fatalf("get CUDN: %v", err)
+	}
+
+	if err := unstructured.SetNestedSlice(cudn.Object, []interface{}{
+		map[string]interface{}{
+			"type":    "NetworkCreated",
+			"status":  "False",
+			"reason":  "NetworkAttachmentDefinitionSyncError",
+			"message": strings.Repeat("invalid primary network state for namespace app-partial; ", 700),
+		},
+	}, "status", "conditions"); err != nil {
+		t.Fatalf("set CUDN status: %v", err)
+	}
+
+	if err := c.Update(context.Background(), cudn); err != nil {
+		t.Fatalf("update CUDN status: %v", err)
+	}
+
+	r := &BGPRoutingReconciler{Client: c, Scheme: s}
+	if _, err := r.Reconcile(context.Background(), reconcile.Request{NamespacedName: types.NamespacedName{Name: "prod"}}); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+
+	updated := &networkingapi.BGPRouting{}
+	if err := c.Get(context.Background(), types.NamespacedName{Name: "prod"}, updated); err != nil {
+		t.Fatalf("get routing: %v", err)
+	}
+
+	if updated.Status.Phase != networkingapi.PhaseDegraded {
+		t.Fatalf("phase = %s, want Degraded", updated.Status.Phase)
+	}
+
+	for _, cond := range updated.Status.Conditions {
+		if len(cond.Message) > maxConditionMessage {
+			t.Errorf("%s message is %d bytes, over the %d-byte limit", cond.Type, len(cond.Message), maxConditionMessage)
+		}
+	}
+
+	cond := meta.FindStatusCondition(updated.Status.Conditions, networkingapi.ConditionNetworkCreated)
+	if cond == nil || cond.Reason != ReasonCUDNFailed {
+		t.Fatalf("NetworkCreated = %#v, want reason %s", cond, ReasonCUDNFailed)
+	}
+
+	if !strings.Contains(cond.Message, "NetworkAttachmentDefinitionSyncError") {
+		t.Errorf("NetworkCreated message lost the failure reason: %q", cond.Message[:min(len(cond.Message), 200)])
+	}
+
+	// A cut lands at most three bytes short of the limit, backing off to a
+	// rune boundary; anything shorter has lost text it had room for.
+	if len(cond.Message) < maxConditionMessage-3 {
+		t.Errorf("%s message is %d bytes, want it cut at the %d-byte limit", cond.Type, len(cond.Message), maxConditionMessage)
+	}
+}
+
 func TestRoutingReconcile_RepeatedReconcile_DoesNotRewriteSharedRouteAdvertisements(t *testing.T) {
 	config := newReadyBGPCloudConfiguration()
 	routingProd := newTestBGPRouting()
