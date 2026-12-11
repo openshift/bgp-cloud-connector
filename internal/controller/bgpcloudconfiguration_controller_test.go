@@ -490,6 +490,142 @@ func TestConfigReconcile_AWSFullReconcile(t *testing.T) {
 	}
 }
 
+// frr-k8s is a DaemonSet on every node, masters and non-routers included, so
+// a node that never finishes starting its pod leaves one frr-k8s pod Pending
+// for as long as that node is unhealthy. The router nodes' cloud resources --
+// peers for routers that joined, removal of peers for routers that left,
+// SourceDestCheck -- must still be reconciled meanwhile.
+func TestConfigReconcile_PendingFRRPodOnNonRouterDoesNotBlockCloudReconcile(t *testing.T) {
+	mock := &mockPlatform{}
+	config := newTestBGPCloudConfigurationWithAWS()
+	s := configTestScheme()
+
+	network := &unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "operator.openshift.io/v1",
+			"kind":       "Network",
+			"metadata":   map[string]interface{}{"name": "cluster"},
+			"spec":       map[string]interface{}{},
+		},
+	}
+	frrNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: FRRNamespace}}
+	router := newRouterNode("router-1", "10.0.1.10", "us-east-1a", "aws:///us-east-1a/i-001")
+	worker := &corev1.Node{ObjectMeta: metav1.ObjectMeta{
+		Name:   "worker-2",
+		Labels: map[string]string{"topology.kubernetes.io/zone": "us-east-1a"},
+	}}
+	routerFRRPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "frr-k8s-router", Namespace: FRRNamespace, Labels: map[string]string{"app": "frr-k8s"}},
+		Spec:       corev1.PodSpec{NodeName: router.Name},
+		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	workerFRRPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "frr-k8s-worker", Namespace: FRRNamespace, Labels: map[string]string{"app": "frr-k8s"}},
+		Spec:       corev1.PodSpec{NodeName: worker.Name},
+		Status:     corev1.PodStatus{Phase: corev1.PodPending},
+	}
+
+	c := fake.NewClientBuilder().WithScheme(s).
+		WithObjects(config, network, frrNS, router, worker, routerFRRPod, workerFRRPod).
+		WithStatusSubresource(config).
+		Build()
+
+	r := &BGPCloudConfigurationReconciler{
+		Client: c, Scheme: s,
+		PlatformBuilder: func(_ context.Context, _ client.Client, _ *networkingapi.BGPCloudConfiguration) (platform.CloudPlatform, error) {
+			return mock, nil
+		},
+	}
+
+	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: "cluster"}}
+	// First reconcile adds the finalizer.
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("first reconcile: %v", err)
+	}
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("second reconcile: %v", err)
+	}
+
+	if !mock.reconcileNodesCalled {
+		t.Fatal("ReconcileNodes was not called: a Pending frr-k8s pod on a non-router node blocked the router's cloud reconcile")
+	}
+	if len(mock.reconcileNodesArgs) != 1 || mock.reconcileNodesArgs[0].Name != router.Name {
+		t.Errorf("ReconcileNodes nodes = %v, want only %s", mock.reconcileNodesArgs, router.Name)
+	}
+}
+
+// FRR counts as deployed once one frr-k8s pod is Running. Until then the
+// controller waits in Phase 2 and touches no cloud resources. A pod being
+// deleted keeps phase Running until it is gone, so it does not count: an old
+// pod terminating while its replacements are Pending leaves no speaker.
+func TestConfigReconcile_WaitsForFRRUntilOnePodIsRunning(t *testing.T) {
+	frrPod := func(name string, phase corev1.PodPhase) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: FRRNamespace, Labels: map[string]string{"app": "frr-k8s"}},
+			Status:     corev1.PodStatus{Phase: phase},
+		}
+	}
+
+	terminating := frrPod("frr-k8s-old", corev1.PodRunning)
+	terminating.DeletionTimestamp = &metav1.Time{Time: time.Now()}
+	terminating.Finalizers = []string{"test.example.com/hold"}
+
+	cases := []struct {
+		name string
+		pods []client.Object
+	}{
+		{name: "no frr-k8s pods"},
+		{name: "only Pending pods", pods: []client.Object{frrPod("frr-k8s-a", corev1.PodPending), frrPod("frr-k8s-b", corev1.PodPending)}},
+		{name: "a Running pod being deleted", pods: []client.Object{terminating, frrPod("frr-k8s-new", corev1.PodPending)}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := &mockPlatform{}
+			config := newTestBGPCloudConfigurationWithAWS()
+			s := configTestScheme()
+			frrNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: FRRNamespace}}
+			router := newRouterNode("router-1", "10.0.1.10", "us-east-1a", "aws:///us-east-1a/i-001")
+			objects := append([]client.Object{config, newEmptyNetwork(), frrNS, router}, tc.pods...)
+
+			c := fake.NewClientBuilder().WithScheme(s).
+				WithObjects(objects...).
+				WithStatusSubresource(config).
+				Build()
+
+			r := &BGPCloudConfigurationReconciler{
+				Client: c, Scheme: s,
+				PlatformBuilder: func(_ context.Context, _ client.Client, _ *networkingapi.BGPCloudConfiguration) (platform.CloudPlatform, error) {
+					return mock, nil
+				},
+			}
+
+			req := reconcile.Request{NamespacedName: types.NamespacedName{Name: "cluster"}}
+			// First reconcile adds the finalizer.
+			if _, err := r.Reconcile(context.Background(), req); err != nil {
+				t.Fatalf("first reconcile: %v", err)
+			}
+			if _, err := r.Reconcile(context.Background(), req); err != nil {
+				t.Fatalf("second reconcile: %v", err)
+			}
+
+			if mock.reconcileNodesCalled {
+				t.Error("ReconcileNodes was called before any frr-k8s pod was running")
+			}
+
+			updated := &networkingapi.BGPCloudConfiguration{}
+			if err := c.Get(context.Background(), req.NamespacedName, updated); err != nil {
+				t.Fatalf("getting config: %v", err)
+			}
+
+			cond := meta.FindStatusCondition(updated.Status.Conditions, networkingapi.ConditionFRRNamespaceReady)
+			if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != ReasonWaitingForFRR {
+				t.Errorf("FRRNamespaceReady = %+v, want False/%s", cond, ReasonWaitingForFRR)
+			}
+		})
+	}
+}
+
 func TestConfigReconcile_RetriesCloudFailureAfterSpecChange(t *testing.T) {
 	config := newTestBGPCloudConfigurationWithAWS()
 	config.Finalizers = []string{ConfigFinalizerName}
