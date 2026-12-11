@@ -114,10 +114,9 @@ var permissions = []string{
 	// up when the operator creates the spoke rather than adopting one
 	// somebody else made.
 	"compute.networks.get",
-	// canIpForward and nested virtualisation are both whole-instance
-	// updates, not interface ones: compute.instances.updateNetworkInterface
-	// is not enough, which a cluster said with a 403 rather than a
-	// reading of the docs.
+	// canIpForward is a whole-instance update, not an interface one:
+	// compute.instances.updateNetworkInterface is not enough, which a
+	// cluster said with a 403 rather than a reading of the docs.
 	"compute.instances.get",
 	"compute.instances.update",
 	// Every mutation returns a long-running operation that has to be

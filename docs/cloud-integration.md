@@ -70,7 +70,6 @@ GCP peers nodes with a **Cloud Router**, but only after each node joins a **Netw
 |:---|:---|:---|
 | Discover neighbours | `RoutersService.Get` — reads Cloud Router interface `ipRange`s (neighbours) and `bgp.asn` (remote ASN) | Every reconcile |
 | Set `canIpForward` | `InstancesService.Get` + `Instances.Update` (non-disruptive `REFRESH`) | New BGP speaker, or a node matching `spec.forwardingNodeSelector` |
-| Enable nested virtualization | `Instances.Update` (`RESTART` — **restarts the instance**) | New node, when `spec.gcp.enableNestedVirtualization` (default true) |
 | Reconcile NCC spokes | NCC `Spoke` get/create/patch/delete | Node set changes — done **before** peering (spoke membership is a precondition) |
 | Reconcile Cloud Router peers | `Routers.Update` (patches the whole peer list) | BGP-enabled worker node added, removed, or IP changed |
 
@@ -81,7 +80,6 @@ GCP-specific behaviour:
 - **NCC spoke membership precedes peering.** A VM cannot peer with a Cloud Router until it belongs to a router-appliance spoke. Spokes are numbered `<spokePrefix>-0`, `<spokePrefix>-1`, … at **≤8 instances each**; surplus numbered spokes are pruned.
 - **The Cloud Router must not be the installer's Cloud NAT router** — that router has no interfaces and carries cluster egress; discovery fails against it.
 - **Ownership is by name/description.** Cloud Router peers can't carry labels, so the peer **name** (`<clusterName>-bgp-…`) marks ownership; spokes are matched by numbered name prefix and a managed-by description. Other clusters' peers are preserved.
-- **Nested virtualization restarts the instance** — enabling it is disruptive by design (KubeVirt needs it).
 
 ## Multi-cloud support
 

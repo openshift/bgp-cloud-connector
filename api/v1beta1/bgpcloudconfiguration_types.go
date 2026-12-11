@@ -198,8 +198,14 @@ type GCPConfig struct {
 	// +kubebuilder:validation:MinLength=1
 	CloudRouterName string    `json:"cloudRouterName"`
 	NCC             NCCConfig `json:"ncc"`
-	// enableNestedVirtualization turns on nested virtualization on the router
-	// instances, which KubeVirt needs. Enabling it restarts the instance.
+	// enableNestedVirtualization is deprecated and ignored. The operator no
+	// longer changes an instance's nested-virtualization setting. OpenShift
+	// Virtualization is not supported on nested virtualization on GCP; the
+	// supported worker is a metal instance. An instance that already has
+	// nested virtualization keeps it.
+	//
+	// Deprecated: this field has no effect. It is retained for API
+	// compatibility on v1beta1 and will be removed in a future API version.
 	// +optional
 	// +kubebuilder:default=true
 	EnableNestedVirtualization *bool `json:"enableNestedVirtualization,omitempty"`

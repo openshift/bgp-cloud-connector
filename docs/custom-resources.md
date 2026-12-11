@@ -129,7 +129,7 @@ spec:
       hubName: <ncc-hub-name>
       spokePrefix: <spoke-name-prefix>
       # siteToSiteDataTransfer: false
-    # enableNestedVirtualization: true      # default true; enabling restarts the instance
+    # enableNestedVirtualization: true      # deprecated and ignored; the operator no longer changes this
 ```
 
 ### Forwarding-only nodes (optional, any cloud platform)
@@ -227,7 +227,7 @@ spec:
 | `spec.gcp.ncc.hubName` | Under `platform: GCP` | Network Connectivity Center hub the router nodes attach to as spokes. Spoke membership is a precondition of peering. |
 | `spec.gcp.ncc.spokePrefix` | Under `platform: GCP` | Name prefix for the operator-managed NCC spokes. Spokes are numbered `<prefix>-0`, `<prefix>-1`, … at ≤8 router-appliance instances each. |
 | `spec.gcp.ncc.siteToSiteDataTransfer` | No | Enable NCC site-to-site data transfer on the managed spokes. Part of the spoke drift check. |
-| `spec.gcp.enableNestedVirtualization` | No (default `true`) | Enable nested virtualization on the router instances (needed by KubeVirt). **Enabling restarts the instance.** |
+| `spec.gcp.enableNestedVirtualization` | No (default `true`) | **Deprecated and ignored.** The operator no longer changes an instance's nested-virtualization setting. Retained for API compatibility on `v1beta1`. |
 
 **BGPCloudConfiguration status** (populated by the operator):
 
