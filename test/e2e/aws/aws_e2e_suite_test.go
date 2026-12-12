@@ -149,6 +149,11 @@ var _ = BeforeSuite(func() {
 			endpointsByAZ[az] = append(endpointsByAZ[az], epBySubnet[sid]...)
 		}
 	}
+
+	// A run killed during E2E-AWS-09 leaves its stuck frr-k8s pod
+	// behind, and E2E-AWS-01 requires every frr-k8s pod to be Running.
+	By("removing a stuck frr-k8s pod a previous run left behind")
+	Expect(e2e.DeleteStuckFRRPod(context.Background(), k8sClient)).To(Succeed())
 })
 
 func loadManifest(path string, obj runtime.Object) {

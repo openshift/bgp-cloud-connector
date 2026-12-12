@@ -1,0 +1,41 @@
+package tls
+
+import (
+	"testing"
+
+	configv1 "github.com/openshift/api/config/v1"
+)
+
+// The API only lets tlsAdherence hold LegacyAdheringComponentsOnly or
+// StrictAllComponents, and refuses to remove it once set, so NoOpinion is
+// reachable only as an absent field. That makes absent -> Legacy the one
+// transition that changes the policy without changing what we serve.
+func TestAdherenceChangeNeedsRestart(t *testing.T) {
+	const (
+		noOpinion = configv1.TLSAdherencePolicy("")
+		legacy    = configv1.TLSAdherencePolicyLegacyAdheringComponentsOnly
+		strict    = configv1.TLSAdherencePolicyStrictAllComponents
+	)
+
+	tests := []struct {
+		name string
+		from configv1.TLSAdherencePolicy
+		to   configv1.TLSAdherencePolicy
+		want bool
+	}{
+		{"unset to legacy honours neither", noOpinion, legacy, false},
+		{"legacy to unset honours neither", legacy, noOpinion, false},
+		{"unset to strict starts honouring", noOpinion, strict, true},
+		{"legacy to strict starts honouring", legacy, strict, true},
+		{"strict to legacy stops honouring", strict, legacy, true},
+		{"strict to unset stops honouring", strict, noOpinion, true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := adherenceChangeNeedsRestart(tt.from, tt.to); got != tt.want {
+				t.Fatalf("adherenceChangeNeedsRestart(%q, %q) = %v, want %v", tt.from, tt.to, got, tt.want)
+			}
+		})
+	}
+}

@@ -230,12 +230,12 @@ func (r *BGPCloudConfigurationReconciler) Reconcile(ctx context.Context, req ctr
 			c.Status.ObservedGeneration = c.Generation
 			setSummaryConditions(&c.Status.Phase, &c.Status.Conditions, c.Generation,
 				networkingapi.PhaseConfiguring, ReasonWaitingForFRR,
-				"Waiting for openshift-frr-k8s namespace and pods")
+				"Waiting for the openshift-frr-k8s namespace and a running frr-k8s pod")
 			meta.SetStatusCondition(&c.Status.Conditions, metav1.Condition{
 				Type:               networkingapi.ConditionFRRNamespaceReady,
 				Status:             metav1.ConditionFalse,
 				Reason:             ReasonWaitingForFRR,
-				Message:            "Waiting for openshift-frr-k8s namespace and pods",
+				Message:            "Waiting for the openshift-frr-k8s namespace and a running frr-k8s pod",
 				ObservedGeneration: c.Generation,
 			})
 		}); err != nil {
@@ -248,7 +248,7 @@ func (r *BGPCloudConfigurationReconciler) Reconcile(ctx context.Context, req ctr
 		Type:               networkingapi.ConditionFRRNamespaceReady,
 		Status:             metav1.ConditionTrue,
 		Reason:             ReasonFRRReady,
-		Message:            "FRR namespace and pods are running",
+		Message:            "FRR namespace exists and an frr-k8s pod is running",
 		ObservedGeneration: config.Generation,
 	})
 
@@ -298,14 +298,17 @@ func (r *BGPCloudConfigurationReconciler) Reconcile(ctx context.Context, req ctr
 		networkingapi.ConditionCloudEndpointsDiscovered,
 	)
 	haveCachedPlan := len(previousPeerGroups) > 0
-	cloudReconcileFailed := false
+	// The last cloud pass failed, or is waiting on a peer: either way it did
+	// not finish, and nothing else may make the next one due.
+	cloudPassUnfinished := false
 	if condition := meta.FindStatusCondition(baselineStatus.Conditions, networkingapi.ConditionCloudResourcesReconciled); condition != nil {
-		cloudReconcileFailed = condition.Status == metav1.ConditionFalse && condition.Reason == ReasonCloudReconcileFailed
+		cloudPassUnfinished = condition.Status == metav1.ConditionFalse &&
+			(condition.Reason == ReasonCloudReconcileFailed || condition.Reason == ReasonPeersPending)
 	}
 	cloudReconcileDue := specChanged || !endpointsKnown || !haveCachedPlan ||
 		readyCloudResourcesDue(config) ||
 		(cloudNodeMetadata && baselineStatus.LastCloudReconciledInventoryHash != inventoryHash) ||
-		cloudReconcileFailed
+		cloudPassUnfinished
 	// Refresh health from the last known peering plan before cloud discovery.
 	// This keeps the health snapshot independent from provider errors and from
 	// the cloud reconciliation deadline.
@@ -419,6 +422,8 @@ func (r *BGPCloudConfigurationReconciler) Reconcile(ctx context.Context, req ctr
 		ObservedGeneration: config.Generation,
 	})
 
+	var peersPending bool
+
 	// Phase 5: Reconcile cloud resources (if configured)
 	if cloudPlatform != nil && cloudReconcileDue {
 		log.Info("Phase 5: reconciling cloud resources")
@@ -441,35 +446,76 @@ func (r *BGPCloudConfigurationReconciler) Reconcile(ctx context.Context, req ctr
 				ObservedGeneration: config.Generation,
 			})
 		}
-		if err := cloudPlatform.ReconcileNodes(ctx, routerNodes); err != nil {
+		// A pending peer is a wait, not a fault, and the pass is not recorded
+		// as done: with the inventory unchanged, a recorded pass keeps the
+		// next ones off the cloud until the resync is due. The phase is left
+		// alone, since every BGPRouting waits for it to be Ready.
+		err := cloudPlatform.ReconcileNodes(ctx, routerNodes)
+		peersPending = errors.Is(err, platform.ErrPeersPending)
+		if err != nil && !peersPending {
 			res, err := r.setDegraded(ctx, config, *baselineStatus, networkingapi.ConditionCloudResourcesReconciled,
 				ReasonCloudReconcileFailed, fmt.Sprintf("failed to reconcile cloud resources: %v", err))
 			return r.emitIncompleteIfWritten(config, incompleteEvent, res, err)
 		}
-		now := metav1.Now()
-		config.Status.LastCloudReconcileTime = &now
-		config.Status.LastCloudReconciledInventoryHash = inventoryHash
-		if readyPhase {
-			meta.SetStatusCondition(&config.Status.Conditions, metav1.Condition{
-				Type:               networkingapi.ConditionCloudResourcesReconciled,
-				Status:             metav1.ConditionTrue,
-				Reason:             ReasonReconciled,
-				Message:            "Cloud BGP peerings and forwarding settings reconciled",
-				ObservedGeneration: config.Generation,
-			})
-		} else {
+
+		if peersPending {
+			log.Info("a route server peer is waiting for an earlier one to finish deleting, requeueing")
+
+			// The wait is timed from its own start. A condition already
+			// False for another reason would lend it that reason's
+			// transition time, and the backoff would start late.
+			if cond := meta.FindStatusCondition(config.Status.Conditions, networkingapi.ConditionCloudResourcesReconciled); cond != nil && cond.Reason != ReasonPeersPending {
+				meta.RemoveStatusCondition(&config.Status.Conditions, networkingapi.ConditionCloudResourcesReconciled)
+			}
+
 			meta.SetStatusCondition(&config.Status.Conditions, metav1.Condition{
 				Type:               networkingapi.ConditionCloudResourcesReconciled,
 				Status:             metav1.ConditionFalse,
-				Reason:             ReasonNodesIncomplete,
-				Message:            "Cloud resources reconciled only for complete selected nodes",
+				Reason:             ReasonPeersPending,
+				Message:            truncateConditionMessage(capitalise(err.Error())),
 				ObservedGeneration: config.Generation,
 			})
+		} else {
+			now := metav1.Now()
+			config.Status.LastCloudReconcileTime = &now
+			config.Status.LastCloudReconciledInventoryHash = inventoryHash
+			if readyPhase {
+				meta.SetStatusCondition(&config.Status.Conditions, metav1.Condition{
+					Type:               networkingapi.ConditionCloudResourcesReconciled,
+					Status:             metav1.ConditionTrue,
+					Reason:             ReasonReconciled,
+					Message:            "Cloud BGP peerings and forwarding settings reconciled",
+					ObservedGeneration: config.Generation,
+				})
+			} else {
+				meta.SetStatusCondition(&config.Status.Conditions, metav1.Condition{
+					Type:               networkingapi.ConditionCloudResourcesReconciled,
+					Status:             metav1.ConditionFalse,
+					Reason:             ReasonNodesIncomplete,
+					Message:            "Cloud resources reconciled only for complete selected nodes",
+					ObservedGeneration: config.Generation,
+				})
+			}
 		}
 	}
 
 	res, err := r.completeReconcile(ctx, config, *baselineStatus, readyPhase)
+	if err == nil && peersPending && config.Status.Phase != networkingapi.PhaseDegraded {
+		res.RequeueAfter = min(res.RequeueAfter, peersPendingRetry(config.Status.Conditions))
+	}
 	return r.emitIncompleteIfWritten(config, incompleteEvent, res, err)
+}
+
+// peersPendingRetry is how soon to retry a pass that is waiting for a peer
+// to finish deleting: every ten seconds for the first two minutes of the
+// wait, since EC2 usually finishes within seconds, then every thirty.
+func peersPendingRetry(conds []metav1.Condition) time.Duration {
+	cond := meta.FindStatusCondition(conds, networkingapi.ConditionCloudResourcesReconciled)
+	if time.Since(cond.LastTransitionTime.Time) >= 2*time.Minute {
+		return 30 * time.Second
+	}
+
+	return 10 * time.Second
 }
 
 // emitIncompleteIfWritten emits the deferred inventory warning only after the
@@ -503,11 +549,31 @@ func (r *BGPCloudConfigurationReconciler) completeReconcile(
 	}
 
 	if err := r.patchConfigStatus(ctx, config, baselineStatus, func(c *networkingapi.BGPCloudConfiguration) {
-		if readyPhase {
+		cloud := meta.FindStatusCondition(c.Status.Conditions, networkingapi.ConditionCloudResourcesReconciled)
+		switch {
+		case readyPhase && cloud != nil && cloud.Reason == ReasonPeersPending:
+			// A peer waiting on a deleting one leaves the phase Ready, so
+			// the wait is shown in Progressing. Each condition is set once,
+			// in its final form: setting Progressing False and then True
+			// would move its transition time on every pass, and the status
+			// write would start the next pass.
+			c.Status.Phase = networkingapi.PhaseReady
+			for _, cond := range []metav1.Condition{
+				{
+					Type: ConditionAvailable, Status: metav1.ConditionTrue, Reason: ReasonAsExpected,
+					Message: "BGP infrastructure is configured; waiting for the cloud to finish deleting a peer",
+				},
+				{Type: ConditionProgressing, Status: metav1.ConditionTrue, Reason: ReasonPeersPending, Message: cloud.Message},
+				{Type: ConditionDegraded, Status: metav1.ConditionFalse, Reason: ReasonAsExpected},
+			} {
+				cond.ObservedGeneration = c.Generation
+				meta.SetStatusCondition(&c.Status.Conditions, cond)
+			}
+		case readyPhase:
 			setSummaryConditions(&c.Status.Phase, &c.Status.Conditions, c.Generation,
 				networkingapi.PhaseReady, ReasonAsExpected,
 				"BGP infrastructure is configured and all router nodes are complete")
-		} else {
+		default:
 			setSummaryConditions(&c.Status.Phase, &c.Status.Conditions, c.Generation,
 				networkingapi.PhaseConfiguring, ReasonNodesIncomplete,
 				"Waiting for all selected router nodes to report IP, zone and providerID")
@@ -837,24 +903,35 @@ func formatIncompleteNodesMessage(incomplete []platform.RouterNode, requireCloud
 		}
 		parts = append(parts, n.Name+" (missing "+strings.Join(missing, "/")+")")
 	}
-	return truncateConditionMessage(fmt.Sprintf("%d selected node(s) incomplete: %s", len(incomplete), strings.Join(parts, "; ")))
+	return fmt.Sprintf("%d selected node(s) incomplete: %s", len(incomplete), strings.Join(parts, "; "))
 }
+
+// maxConditionMessage is the API's limit on a condition message, in bytes.
+const maxConditionMessage = 32768
 
 // truncateConditionMessage keeps a message inside the 32768-byte limit the API
 // server enforces on condition messages. An over-long message fails status
 // validation, which on the deletion path would wedge the finalizer.
 func truncateConditionMessage(msg string) string {
-	const maxConditionMessage = 32768
 	if len(msg) <= maxConditionMessage {
 		return msg
 	}
-	// Cut back to a rune boundary: a byte-exact cut can split a multi-byte
-	// sequence, and invalid UTF-8 is rejected just as an over-long message is.
-	truncated := msg[:maxConditionMessage]
-	for len(truncated) > 0 && !utf8.ValidString(truncated) {
-		truncated = truncated[:len(truncated)-1]
+	// Invalid UTF-8 is rejected just as an over-long message is. Invalid
+	// bytes become '?' first, so one early in the message cannot stop the
+	// cut short of the limit.
+	msg = strings.ToValidUTF8(msg, "?")
+	if len(msg) <= maxConditionMessage {
+		return msg
 	}
-	return truncated
+
+	// Cut back to the start of the rune the limit falls in: a byte-exact cut
+	// can split a multi-byte sequence.
+	cut := maxConditionMessage
+	for cut > 0 && !utf8.RuneStart(msg[cut]) {
+		cut--
+	}
+
+	return msg[:cut]
 }
 
 // manualNetworkCleanupHint names what is left on Network/cluster when deletion
@@ -946,11 +1023,11 @@ func (r *BGPCloudConfigurationReconciler) reconcileDelete(ctx context.Context, c
 					Type:   ConditionDeletionBlocked,
 					Status: metav1.ConditionTrue,
 					Reason: ReasonExternalFRRConfigsExist,
-					Message: truncateConditionMessage(fmt.Sprintf(
+					Message: fmt.Sprintf(
 						"%d FRRConfiguration(s) not owned by this BGPCloudConfiguration still consume the Network/cluster FRR patch; "+
 							"deletion is blocked until they are removed: %s. "+
 							"To finish deletion without reverting the patch, remove the %s finalizer.",
-						len(foreign), strings.Join(foreign, ", "), ConfigFinalizerName)),
+						len(foreign), strings.Join(foreign, ", "), ConfigFinalizerName),
 					ObservedGeneration: c.Generation,
 				})
 			}); err != nil {
