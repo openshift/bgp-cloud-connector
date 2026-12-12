@@ -73,7 +73,11 @@ Phase 5: Reconcile AWS Resources (if spec.aws configured)
   │   its forwarding state could not be read, existing peers are preserved but
   │   missing peers are not created. An inventory containing no speakers leaves
   │   existing peers in place. Nodes that match only forwardingNodeSelector are
-  │   never peered.
+  │   never peered. A speaker whose address on an endpoint is held by a peer
+  │   that is still deleting, the operator's or not, gets its new peer on a
+  │   later pass: the pass is not recorded as done, reports PeersPending and
+  │   requeues every 10 seconds for the first two minutes of the wait, then
+  │   every 30.
   ├── NOTE: forwarding is intentionally never reverted. Removing a node from
   │   the selector, or unsetting forwardingNodeSelector entirely, leaves the
   │   cloud-side forwarding flag enabled. The flag is harmless once set, and
@@ -134,7 +138,7 @@ Both CRs use the same phase enum. `BGPRouting` follows `Pending` → `Configurin
 |:---|:---|
 | `Pending` | CR accepted but prerequisites not met (e.g. `BGPCloudConfiguration` not yet `Ready`) |
 | `Configuring` | Reconciliation in progress, phases executing |
-| `Ready` | All phases completed successfully |
+| `Ready` | All phases completed successfully, except that a router node's peer may be waiting on EC2 (`CloudResourcesReconciled=False`, reason `PeersPending`) |
 | `Degraded` | A phase failed — check `status.conditions` for details |
 
 **BGPCloudConfiguration conditions:**
@@ -151,6 +155,8 @@ Both CRs use the same phase enum. `BGPRouting` follows `Pending` → `Configurin
 | `CloudResourcesReconciled` | `CloudReconcileFailed` | Failed to reconcile cloud peers or node forwarding. Healthy AWS nodes are still reconciled when another node fails; existing peers are preserved when forwarding state is unknown, and the message names every failed node |
 
 > Phase 2 also uses `FRRNamespaceReady=False` with reason `WaitingForFRR` when the FRR namespace or pods are not yet available. This is **not** `Degraded` — the CR stays in `Configuring` and requeues every 10 seconds.
+
+> Phase 5 reports `CloudResourcesReconciled=False` with reason `PeersPending` while a router node's new peer waits for EC2 to finish deleting a peer at the same address on an endpoint, whether the operator created that peer or not: EC2 refuses a new peer at the address until the old one is gone. The message names each address and endpoint, and while the phase is `Ready`, `Progressing` is `True` with reason `PeersPending` and the same message, with `Available` still `True`. This is **not** `Degraded`, however long it lasts, and the wait does not change the phase, which stays `Ready`, or `Configuring` while nodes are incomplete; the pass is not recorded as done and requeues every 10 seconds for the first two minutes of the wait, then every 30, and every 30 while the config is `Degraded` for another reason.
 
 See [aws-authentication.md](aws-authentication.md#troubleshooting) for the credential-related conditions in more detail.
 

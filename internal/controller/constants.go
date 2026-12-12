@@ -97,6 +97,7 @@ const (
 	ReasonNodesIncomplete            = "NodesIncomplete"
 	ReasonWaitingForCloudCredentials = "WaitingForCloudCredentials"
 	ReasonWaitingForConfig           = "WaitingForConfig"
+	ReasonPeersPending               = "PeersPending"
 )
 
 // TerminalDegradedReasons returns condition reasons that must not schedule RequeueAfter.
