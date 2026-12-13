@@ -52,9 +52,9 @@ These steps apply to a new minor and to a z-stream.
 4. Create the production `Release` for the operator and bundle (`releasePlan: bgp-cloud-connector-release-plan-prod`). Set `spec.snapshot` to the snapshot of the green stage release.
 5. Add that released production bundle to the `stable` channel in every catalog template, then regenerate. Example: [#157](https://github.com/openshift/bgp-cloud-connector/pull/157).
 
-   - Templates: there are currently two, `catalog/v4.22/catalog-template.yaml` and `catalog/v5.0/catalog-template.yaml`.
+   - Templates: there are currently three, `catalog/v4.22/catalog-template.yaml`, `catalog/v4.23/catalog-template.yaml` and `catalog/v5.0/catalog-template.yaml`.
    - Bundle image: `registry.redhat.io/bgpcc/bgp-cloud-connector-operator-bundle@sha256:…`. `registry.stage.redhat.io` fails the FBC enterprise contract (`olm.allowed_registries_related`).
    - Upgrade edge: `replaces` names the previous stable bundle. `skipRange` includes every version less than the one being added, so those versions can upgrade directly to it.
-   - Regenerate with `make generate-catalog OCP_VERSION=4.22` and `make generate-catalog OCP_VERSION=5.0`.
+   - Regenerate with `make generate-catalog OCP_VERSION=4.22`, `make generate-catalog OCP_VERSION=4.23` and `make generate-catalog OCP_VERSION=5.0`.
 6. After that pull request merges, a stage release is triggered for each FBC catalog. Check that each of those stage releases is green. Continue only then.
-7. Create one production `Release` per FBC catalog (`bgp-cloud-connector-fbc-v4-22-release-plan-prod` and `bgp-cloud-connector-fbc-v5-0-release-plan-prod`). Set each `spec.snapshot` to the snapshot of that catalog's green stage release.
+7. Create one production `Release` per FBC catalog (`bgp-cloud-connector-fbc-v4-22-release-plan-prod`, `bgp-cloud-connector-fbc-v4-23-release-plan-prod` and `bgp-cloud-connector-fbc-v5-0-release-plan-prod`). Set each `spec.snapshot` to the snapshot of that catalog's green stage release.
