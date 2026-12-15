@@ -17,7 +17,7 @@ Phase 1: Patch Network Operator
           ▼
 Phase 2: Wait for FRR
   ├── Watch for openshift-frr-k8s namespace to exist
-  │   and frr-k8s pods to be running
+  │   and at least one frr-k8s pod to be running
   └── Condition: FRRNamespaceReady
           │
           ▼
@@ -150,7 +150,7 @@ Both CRs use the same phase enum. `BGPRouting` follows `Pending` → `Configurin
 | `FRRConfigurationApplied` | `ApplyFailed` | Failed to create/update one or more FRRConfigurations |
 | `CloudResourcesReconciled` | `CloudReconcileFailed` | Failed to reconcile cloud peers or node forwarding. Healthy AWS nodes are still reconciled when another node fails; existing peers are preserved when forwarding state is unknown, and the message names every failed node |
 
-> Phase 2 also uses `FRRNamespaceReady=False` with reason `WaitingForFRR` when the FRR namespace or pods are not yet available. This is **not** `Degraded` — the CR stays in `Configuring` and requeues every 10 seconds.
+> Phase 2 also uses `FRRNamespaceReady=False` with reason `WaitingForFRR` until the FRR namespace exists and an frr-k8s pod is running. This is **not** `Degraded` — the CR stays in `Configuring` and requeues every 10 seconds.
 
 See [aws-authentication.md](aws-authentication.md#troubleshooting) for the credential-related conditions in more detail.
 

@@ -51,6 +51,7 @@ import (
 
 	networkingapi "github.com/openshift/bgp-cloud-connector/api/v1beta1"
 	gcpplatform "github.com/openshift/bgp-cloud-connector/internal/platform/gcp"
+	e2e "github.com/openshift/bgp-cloud-connector/test/e2e"
 )
 
 var (
@@ -329,6 +330,8 @@ func spokeInstanceNames(spokes []*networkconnectivity.Spoke) []string {
 // leave the spoke and the peers behind and hide the fact that the
 // operator's own cleanup is broken.
 func cleanupE2EObjects(ctx context.Context) {
+	Expect(e2e.DeleteStuckFRRPod(ctx, k8sClient)).To(Succeed())
+
 	routing := &networkingapi.BGPRouting{}
 	if err := k8sClient.Get(ctx, types.NamespacedName{Name: bgpRouting.Name}, routing); err == nil {
 		Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, routing))).To(Succeed())

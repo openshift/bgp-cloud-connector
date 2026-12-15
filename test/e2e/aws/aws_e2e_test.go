@@ -120,6 +120,16 @@ var _ = Describe("AWS E2E", Ordered, func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(peers).NotTo(BeEmpty(), "expected managed route server peers")
 
+			By("verifying every router node has an available peer on every endpoint in its zone")
+			Eventually(func(g Gomega) {
+				for az, ips := range nodeIPsByAZ {
+					for ip := range ips {
+						g.Expect(availableEndpointsFor(ctx, ip)).To(HaveLen(len(endpointsByAZ[az])),
+							"not every endpoint in %s has an available peer for %s", az, ip)
+					}
+				}
+			}).WithTimeout(peerSettleTimeout).WithPolling(pollInterval).Should(Succeed())
+
 			By("verifying SourceDestCheck=false on all router nodes")
 			for _, n := range nodes {
 				instanceID, _, err := awsplatform.ParseProviderID(n.Spec.ProviderID)
@@ -186,65 +196,50 @@ var _ = Describe("AWS E2E", Ordered, func() {
 	})
 
 	// ---------------------------------------------------------------
-	// E2E-AWS-02: Node add/replace/remove cycle
+	// E2E-AWS-02: a node stops being a router, then becomes one again
 	// ---------------------------------------------------------------
-	Context("E2E-AWS-02: Node lifecycle", func() {
-		var initialNodes []corev1.Node
-		var initialPeerCount int
-
-		BeforeAll(func(ctx context.Context) {
-			var err error
-			initialNodes, err = routerNodes(ctx)
-			Expect(err).NotTo(HaveOccurred())
-			peers, err := allManagedPeers(ctx)
-			Expect(err).NotTo(HaveOccurred())
-			initialPeerCount = len(peers)
+	Context("E2E-AWS-02: Router node leaves and rejoins the selector", func() {
+		It("should drop a departing router node's peers and recreate them when the node returns", func(ctx context.Context) {
+			routerLeavesAndRejoins(ctx)
 		})
+	})
 
-		It("should create peers for new router nodes and remove stale ones", func(ctx context.Context) {
-			By("recording initial state")
-			GinkgoWriter.Printf("initial router nodes: %d, initial peers: %d\n",
-				len(initialNodes), initialPeerCount)
+	// ---------------------------------------------------------------
+	// E2E-AWS-09: the same, with an frr-k8s pod stuck Pending
+	//
+	// frr-k8s runs on every node, so a node that cannot start its pod
+	// leaves one Pending. That must not stop the operator acting on the
+	// router nodes whose frr-k8s is running.
+	// ---------------------------------------------------------------
+	Context("E2E-AWS-09: Router node leaves and rejoins while an frr-k8s pod is stuck Pending", func() {
+		It("should still drop and recreate the router node's peers", func(ctx context.Context) {
+			By("creating an frr-k8s pod that can never be scheduled")
+			// Left behind, it would hold every later spec to the same
+			// condition, and every later run too. Registered before the
+			// create, which can fail after the API has stored the pod;
+			// deleting a pod that is not there is a no-op.
+			DeferCleanup(func(ctx context.Context) {
+				Expect(e2e.DeleteStuckFRRPod(ctx, k8sClient)).To(Succeed())
+			})
+			Expect(e2e.CreateStuckFRRPod(ctx, k8sClient)).To(Succeed())
 
-			By("waiting for operator to reconcile (next 5m cycle)")
-			// The operator re-reconciles every 5 minutes; after a node change the
-			// watcher should trigger sooner. We poll until the peer set matches
-			// the current node set.
-			Eventually(func(g Gomega) {
-				nodes, err := routerNodes(ctx)
-				g.Expect(err).NotTo(HaveOccurred())
+			By("waiting for the scheduler to report it Unschedulable")
+			Eventually(func() error {
+				return e2e.CheckStuckFRRPodUnschedulable(ctx, k8sClient)
+			}).WithTimeout(time.Minute).WithPolling(5 * time.Second).Should(Succeed())
 
-				expectedIPs := make(map[string]bool)
-				for _, n := range nodes {
-					expectedIPs[nodeInternalIP(&n)] = true
-				}
+			routerLeavesAndRejoins(ctx)
 
-				peers, err := allManagedPeers(ctx)
-				g.Expect(err).NotTo(HaveOccurred())
+			// Had it gone part way through, the operator would have acted
+			// with nothing stuck and this spec would pass for that reason.
+			By("verifying the pod is still there and still Unschedulable")
+			Expect(e2e.CheckStuckFRRPodUnschedulable(ctx, k8sClient)).To(Succeed())
 
-				peerIPs := make(map[string]bool)
-				for _, p := range peers {
-					if p.PeerAddress != nil {
-						peerIPs[*p.PeerAddress] = true
-					}
-				}
-
-				// Every router node IP should have peers
-				for ip := range expectedIPs {
-					g.Expect(peerIPs).To(HaveKey(ip), "missing peer for node IP %s", ip)
-				}
-
-				// SourceDestCheck should be disabled
-				for _, n := range nodes {
-					instanceID, _, err := awsplatform.ParseProviderID(n.Spec.ProviderID)
-					g.Expect(err).NotTo(HaveOccurred())
-					inst, err := describeInstance(ctx, instanceID)
-					g.Expect(err).NotTo(HaveOccurred())
-					eni := primaryENI(inst)
-					g.Expect(eni).NotTo(BeNil())
-					g.Expect(aws.ToBool(eni.SourceDestCheck)).To(BeFalse())
-				}
-			}).WithTimeout(reconcileTimeout).WithPolling(pollInterval).Should(Succeed())
+			By("verifying the config still reports FRR ready")
+			cfg := &networkingapi.BGPCloudConfiguration{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: bgpConfig.Name}, cfg)).To(Succeed())
+			Expect(meta.IsStatusConditionTrue(cfg.Status.Conditions, networkingapi.ConditionFRRNamespaceReady)).To(BeTrue(),
+				"FRRNamespaceReady is not True with one frr-k8s pod Pending")
 		})
 	})
 
@@ -815,4 +810,184 @@ var _ = Describe("AWS E2E", Ordered, func() {
 
 func itoa(i int) string {
 	return fmt.Sprintf("%d", i)
+}
+
+func labelRouterNode(ctx context.Context, name string) {
+	patchRouterLabels(ctx, name, false)
+}
+
+func unlabelRouterNode(ctx context.Context, name string) {
+	patchRouterLabels(ctx, name, true)
+}
+
+func patchRouterLabels(ctx context.Context, name string, remove bool) {
+	node := &corev1.Node{}
+	Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name}, node)).To(Succeed())
+	patch := client.MergeFrom(node.DeepCopy())
+	for k, v := range bgpConfig.Spec.RouterNodeSelector {
+		if remove {
+			delete(node.Labels, k)
+		} else {
+			node.Labels[k] = v
+		}
+	}
+	Expect(k8sClient.Patch(ctx, node, patch)).To(Succeed())
+}
+
+// livePeerIPs is the set of addresses with a managed peer that is not
+// being deleted. listManagedPeers keeps peers in deleting, which still
+// carry the address of a node the operator has let go.
+func livePeerIPs(peers []ec2types.RouteServerPeer) map[string]bool {
+	ips := make(map[string]bool, len(peers))
+	for _, p := range peers {
+		if p.State != ec2types.RouteServerPeerStateDeleting {
+			ips[aws.ToString(p.PeerAddress)] = true
+		}
+	}
+	return ips
+}
+
+// availableEndpointsFor is the set of route server endpoints holding an
+// available managed peer for ip.
+func availableEndpointsFor(ctx context.Context, ip string) (map[string]bool, error) {
+	peers, err := allManagedPeers(ctx)
+	if err != nil {
+		return nil, err
+	}
+	endpoints := make(map[string]bool)
+	for _, p := range peers {
+		if aws.ToString(p.PeerAddress) == ip && p.State == ec2types.RouteServerPeerStateAvailable {
+			endpoints[aws.ToString(p.RouteServerEndpointId)] = true
+		}
+	}
+	return endpoints, nil
+}
+
+// establishedEndpointsFor is the set of route server endpoints whose
+// managed peer for ip is available with its BGP session up.
+func establishedEndpointsFor(ctx context.Context, ip string) (map[string]bool, error) {
+	peers, err := allManagedPeers(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	endpoints := make(map[string]bool)
+	for _, p := range peers {
+		if aws.ToString(p.PeerAddress) != ip || p.State != ec2types.RouteServerPeerStateAvailable {
+			continue
+		}
+		if p.BgpStatus != nil && p.BgpStatus.Status == ec2types.RouteServerBgpStateUp {
+			endpoints[aws.ToString(p.RouteServerEndpointId)] = true
+		}
+	}
+	return endpoints, nil
+}
+
+// routerLeavesAndRejoins takes the router labels off one router node,
+// waits for its peers to go and the others to stay, puts the labels back,
+// and waits for its peers to return on every endpoint in its zone with
+// their BGP sessions up. The labels are restored at cleanup whatever
+// happens, so a failure leaves the cluster as the later specs expect to
+// find it.
+func routerLeavesAndRejoins(ctx context.Context) {
+	nodes, err := routerNodes(ctx)
+	Expect(err).NotTo(HaveOccurred())
+	// Below two, taking one away empties the selector, and the
+	// operator reads an empty node list as a selector glitch
+	// rather than a request to release the peers. The spec
+	// would then pass with the operator having done nothing.
+	Expect(len(nodes)).To(BeNumerically(">=", 2),
+		"this spec needs at least two router nodes, so that removing one still leaves a router")
+
+	victim := nodes[0]
+	victimIP := nodeInternalIP(&victim)
+	victimAZ := victim.Labels["topology.kubernetes.io/zone"]
+	survivorIPs := make([]string, 0, len(nodes)-1)
+	for i := range nodes[1:] {
+		survivorIPs = append(survivorIPs, nodeInternalIP(&nodes[1:][i]))
+	}
+
+	// EC2 refuses to delete a peer that has not finished being
+	// created, and the previous spec has only just made these.
+	By("waiting for " + victim.Name + "'s peers to reach available")
+	Eventually(func(g Gomega) {
+		g.Expect(availableEndpointsFor(ctx, victimIP)).To(HaveLen(len(endpointsByAZ[victimAZ])),
+			"not every endpoint in %s has an available peer for %s", victimAZ, victimIP)
+	}).WithTimeout(peerSettleTimeout).WithPolling(pollInterval).Should(Succeed())
+
+	// A router has one peer per endpoint in its zone, so a survivor
+	// that lost one of them would keep its address. Its peers are
+	// tracked by ID.
+	before, err := allManagedPeers(ctx)
+	Expect(err).NotTo(HaveOccurred())
+
+	var survivorIDs []string
+	for _, p := range before {
+		if slices.Contains(survivorIPs, aws.ToString(p.PeerAddress)) && p.State != ec2types.RouteServerPeerStateDeleting {
+			survivorIDs = append(survivorIDs, aws.ToString(p.RouteServerPeerId))
+		}
+	}
+	Expect(survivorIDs).NotTo(BeEmpty(), "the other router nodes have no peers to keep")
+
+	By("removing the router labels from " + victim.Name)
+	// Put back whatever happens below, so a failure here leaves
+	// the cluster as the later specs expect to find it rather
+	// than one router short. Registered before the unlabel, which
+	// can fail after the API has applied it; relabelling a node
+	// that kept its labels is a no-op.
+	DeferCleanup(func(ctx context.Context) {
+		labelRouterNode(ctx, victim.Name)
+	})
+	unlabelRouterNode(ctx, victim.Name)
+
+	By("waiting for its peers to go, and for the others to stay")
+	Eventually(func(g Gomega) {
+		peers, listErr := allManagedPeers(ctx)
+		g.Expect(listErr).NotTo(HaveOccurred())
+		live := livePeerIPs(peers)
+		g.Expect(live).NotTo(HaveKey(victimIP),
+			"the Route Server still peers %s, which is no longer a router node", victim.Name)
+		for _, ip := range survivorIPs {
+			g.Expect(live).To(HaveKey(ip), "unlabelling one node took the peers for %s with it", ip)
+		}
+
+		state := make(map[string]ec2types.RouteServerPeerState, len(peers))
+		for _, p := range peers {
+			state[aws.ToString(p.RouteServerPeerId)] = p.State
+		}
+
+		for _, id := range survivorIDs {
+			g.Expect(state).To(HaveKey(id), "unlabelling one node removed another node's peer %s", id)
+			g.Expect(state[id]).NotTo(Equal(ec2types.RouteServerPeerStateDeleting),
+				"unlabelling one node is deleting another node's peer %s", id)
+		}
+	}).WithTimeout(reconcileTimeout).WithPolling(pollInterval).Should(Succeed())
+
+	By("putting the router labels back on " + victim.Name)
+	labelRouterNode(ctx, victim.Name)
+
+	By("waiting for its peers to come back on every endpoint in " + victimAZ)
+	Eventually(func(g Gomega) {
+		g.Expect(availableEndpointsFor(ctx, victimIP)).To(HaveLen(len(endpointsByAZ[victimAZ])),
+			"not every endpoint in %s has an available peer for %s", victimAZ, victimIP)
+	}).WithTimeout(peerSettleTimeout).WithPolling(pollInterval).Should(Succeed())
+
+	By("waiting for its BGP sessions to come up on every endpoint in " + victimAZ)
+	Eventually(func(g Gomega) {
+		g.Expect(establishedEndpointsFor(ctx, victimIP)).To(HaveLen(len(endpointsByAZ[victimAZ])),
+			"not every endpoint in %s has an established session with %s", victimAZ, victimIP)
+	}).WithTimeout(peerSettleTimeout).WithPolling(pollInterval).Should(Succeed())
+
+	// The operator never re-enables SourceDestCheck on a node that
+	// leaves, so this shows the node is forwarding, not that the
+	// operator disabled it again.
+	By("verifying SourceDestCheck=false on " + victim.Name)
+	instanceID, _, err := awsplatform.ParseProviderID(victim.Spec.ProviderID)
+	Expect(err).NotTo(HaveOccurred())
+	inst, err := describeInstance(ctx, instanceID)
+	Expect(err).NotTo(HaveOccurred())
+	eni := primaryENI(inst)
+	Expect(eni).NotTo(BeNil(), "primary ENI should exist for %s", victim.Name)
+	Expect(aws.ToBool(eni.SourceDestCheck)).To(BeFalse(),
+		"SourceDestCheck should be disabled on %s", victim.Name)
 }

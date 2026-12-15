@@ -230,12 +230,12 @@ func (r *BGPCloudConfigurationReconciler) Reconcile(ctx context.Context, req ctr
 			c.Status.ObservedGeneration = c.Generation
 			setSummaryConditions(&c.Status.Phase, &c.Status.Conditions, c.Generation,
 				networkingapi.PhaseConfiguring, ReasonWaitingForFRR,
-				"Waiting for openshift-frr-k8s namespace and pods")
+				"Waiting for the openshift-frr-k8s namespace and a running frr-k8s pod")
 			meta.SetStatusCondition(&c.Status.Conditions, metav1.Condition{
 				Type:               networkingapi.ConditionFRRNamespaceReady,
 				Status:             metav1.ConditionFalse,
 				Reason:             ReasonWaitingForFRR,
-				Message:            "Waiting for openshift-frr-k8s namespace and pods",
+				Message:            "Waiting for the openshift-frr-k8s namespace and a running frr-k8s pod",
 				ObservedGeneration: c.Generation,
 			})
 		}); err != nil {
@@ -248,7 +248,7 @@ func (r *BGPCloudConfigurationReconciler) Reconcile(ctx context.Context, req ctr
 		Type:               networkingapi.ConditionFRRNamespaceReady,
 		Status:             metav1.ConditionTrue,
 		Reason:             ReasonFRRReady,
-		Message:            "FRR namespace and pods are running",
+		Message:            "FRR namespace exists and an frr-k8s pod is running",
 		ObservedGeneration: config.Generation,
 	})
 
