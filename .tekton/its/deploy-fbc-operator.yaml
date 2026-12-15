@@ -79,7 +79,7 @@ spec:
           - name: shared-data
         steps:
           - name: retrieve-mirror-set-and-scorecard-config
-            image: quay.io/konflux-ci/konflux-test:v1.5.13@sha256:6084d99a034b3344e1a748a953b1af06ac470515db85846e82d57699e9cbf942
+            image: quay.io/konflux-ci/konflux-test:v1.5.14@sha256:1acef23484d59fcbfc5efd943c696fdf19cbc6232e534a12d63edfe37016fd89
             computeResources:
               limits:
                 memory: 512Mi
@@ -168,7 +168,7 @@ spec:
               - name: channelName
                 value: $(params.CHANNEL_NAME)
           - name: process-image-mirror-set
-            image: quay.io/konflux-ci/konflux-test:v1.5.13@sha256:6084d99a034b3344e1a748a953b1af06ac470515db85846e82d57699e9cbf942
+            image: quay.io/konflux-ci/konflux-test:v1.5.14@sha256:1acef23484d59fcbfc5efd943c696fdf19cbc6232e534a12d63edfe37016fd89
             computeResources:
               limits:
                 memory: 512Mi
@@ -402,7 +402,7 @@ spec:
                   path: config.json
         steps:
           - name: patch-cluster-pull-secret
-            image: quay.io/konflux-ci/konflux-test:v1.5.13@sha256:6084d99a034b3344e1a748a953b1af06ac470515db85846e82d57699e9cbf942
+            image: quay.io/konflux-ci/konflux-test:v1.5.14@sha256:1acef23484d59fcbfc5efd943c696fdf19cbc6232e534a12d63edfe37016fd89
             computeResources:
               limits:
                 memory: 512Mi
@@ -434,7 +434,7 @@ spec:
               echo "[INFO] Additional pull secret configured"
           - name: install-operator
             onError: continue
-            image: quay.io/konflux-ci/konflux-test:v1.5.13@sha256:6084d99a034b3344e1a748a953b1af06ac470515db85846e82d57699e9cbf942
+            image: quay.io/konflux-ci/konflux-test:v1.5.14@sha256:1acef23484d59fcbfc5efd943c696fdf19cbc6232e534a12d63edfe37016fd89
             computeResources:
               limits:
                 memory: 4Gi
@@ -806,7 +806,7 @@ spec:
               - name: artifact-dir
                 value: "$(workspaces.shared-data.path)/konflux-artifacts"
           - name: list-artifacts
-            image: quay.io/konflux-ci/konflux-test:v1.5.13@sha256:6084d99a034b3344e1a748a953b1af06ac470515db85846e82d57699e9cbf942
+            image: quay.io/konflux-ci/konflux-test:v1.5.14@sha256:1acef23484d59fcbfc5efd943c696fdf19cbc6232e534a12d63edfe37016fd89
             script: |
               #!/bin/bash
               artifacts="$(workspaces.shared-data.path)/konflux-artifacts"
