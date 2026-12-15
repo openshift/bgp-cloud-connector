@@ -1,6 +1,6 @@
 # GCP authentication
 
-The operator needs GCP credentials to read the Cloud Router, rewrite its BGP peers, reconcile the Network Connectivity Center (NCC) router appliance spoke, and set `canIpForward` and nested virtualisation on the router nodes (see [cloud-integration.md](cloud-integration.md)). It gets them the same way it does on [AWS](aws-authentication.md) and [Azure](azure-authentication.md): it creates a `CredentialsRequest` for itself and reads the secret the **Cloud Credential Operator (CCO)** writes in reply. What you have to set up depends on how your cluster hands out GCP credentials.
+The operator needs GCP credentials to read the Cloud Router, rewrite its BGP peers, reconcile the Network Connectivity Center (NCC) router appliance spoke, and set `canIpForward` on the router nodes (see [cloud-integration.md](cloud-integration.md)). It gets them the same way it does on [AWS](aws-authentication.md) and [Azure](azure-authentication.md): it creates a `CredentialsRequest` for itself and reads the secret the **Cloud Credential Operator (CCO)** writes in reply. What you have to set up depends on how your cluster hands out GCP credentials.
 
 ## Which setup applies
 

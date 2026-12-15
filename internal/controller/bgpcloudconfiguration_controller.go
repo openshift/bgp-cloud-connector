@@ -694,7 +694,6 @@ func buildGCPPlatform(ctx context.Context, c client.Client, config *networkingap
 		NCCHubName:      gcpSpec.NCC.HubName,
 		NCCSpokePrefix:  gcpSpec.NCC.SpokePrefix,
 		SiteToSite:      gcpSpec.NCC.SiteToSiteDataTransfer,
-		NestedVirt:      gcpSpec.EnableNestedVirtualization == nil || *gcpSpec.EnableNestedVirtualization,
 		LocalASN:        config.Spec.BGP.LocalASN,
 		ClusterID:       clusterID,
 	}

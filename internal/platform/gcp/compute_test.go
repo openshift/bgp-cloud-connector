@@ -630,52 +630,6 @@ func TestEnsureCanIPForward_EnablesWhenOff(t *testing.T) {
 	}
 }
 
-// TestEnsureNestedVirtualization_InitializesAdvancedFeatures covers the nil
-// AdvancedMachineFeatures case: the method has to allocate the struct before
-// setting the flag, and this field demands a RESTART.
-func TestEnsureNestedVirtualization_InitializesAdvancedFeatures(t *testing.T) {
-	api := &fakeComputeAPI{instances: map[string]*compute.Instance{
-		"us-east1-b/worker-a": {AdvancedMachineFeatures: nil},
-	}}
-	c := &computeClient{api: api}
-
-	changed, err := c.EnsureNestedVirtualization(context.Background(), routerNode("worker-a", "10.0.1.4"))
-	if err != nil {
-		t.Fatalf("EnsureNestedVirtualization: %v", err)
-	}
-	if !changed {
-		t.Fatalf("reported no change when nested virtualization was off")
-	}
-	call := api.updateInstanceCalls[0]
-	if call.inst.AdvancedMachineFeatures == nil || !call.inst.AdvancedMachineFeatures.EnableNestedVirtualization {
-		t.Errorf("nested virtualization was not enabled on the updated instance")
-	}
-	if call.mostDisruptiveAction != "RESTART" {
-		t.Errorf("disruption level = %q, want RESTART", call.mostDisruptiveAction)
-	}
-}
-
-// TestEnsureNestedVirtualization_NoOpWhenAlreadyEnabled matters because this
-// field's update is a RESTART: a needless write reboots a router node and drops
-// its BGP sessions, so an instance already correct must not be touched.
-func TestEnsureNestedVirtualization_NoOpWhenAlreadyEnabled(t *testing.T) {
-	api := &fakeComputeAPI{instances: map[string]*compute.Instance{
-		"us-east1-b/worker-a": {AdvancedMachineFeatures: &compute.AdvancedMachineFeatures{EnableNestedVirtualization: true}},
-	}}
-	c := &computeClient{api: api}
-
-	changed, err := c.EnsureNestedVirtualization(context.Background(), routerNode("worker-a", "10.0.1.4"))
-	if err != nil {
-		t.Fatalf("EnsureNestedVirtualization: %v", err)
-	}
-	if changed {
-		t.Errorf("reported a change when nested virtualization was already on")
-	}
-	if len(api.updateInstanceCalls) != 0 {
-		t.Errorf("restarted an instance that already had nested virtualization on")
-	}
-}
-
 // TestGetRouterTopology_StripsCIDRAndReadsASN pins the two things the topology
 // read has to get right: the peer address is the interface IP with any CIDR
 // suffix removed, and the Cloud Router ASN comes off the Bgp block.
