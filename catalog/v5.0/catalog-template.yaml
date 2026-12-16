@@ -45,4 +45,21 @@ entries:
 - image: registry.redhat.io/bgpcc/bgp-cloud-connector-operator-bundle@sha256:b2a438ed7fa6ac086d5640bbd8c78e2aaaa6e467db522294368bb05402d83794
   name: bgp-cloud-connector.v0.0.1
   schema: olm.bundle
+- schema: olm.deprecations
+  package: bgp-cloud-connector
+  entries:
+  - reference:
+      schema: olm.bundle
+      name: bgp-cloud-connector.v0.1.0
+    message: |
+      bgp-cloud-connector 0.1.0 is deprecated and will be removed from the
+      catalog in a future update. Please update to the latest release in the
+      `stable` channel.
+  - reference:
+      schema: olm.bundle
+      name: bgp-cloud-connector.v0.0.1
+    message: |
+      bgp-cloud-connector 0.0.1 is deprecated and will be removed from the
+      catalog in a future update. Please update to the latest release in the
+      `stable` channel.
 schema: olm.template.basic
