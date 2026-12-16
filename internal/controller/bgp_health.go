@@ -14,6 +14,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -68,6 +69,12 @@ type observedBGPSession struct {
 	VRF       string
 	BGPStatus string
 	BFDStatus string
+
+	// NodeReady is false unless the session's node reports Ready=True.
+	// A stopped node (Unknown) or one still booting (False) is not
+	// running frr-k8s, the only writer of the session, so BGPStatus is
+	// whatever it wrote before the node stopped.
+	NodeReady bool
 }
 
 func observeBGPSessions(ctx context.Context, c client.Client, config *networkingapi.BGPCloudConfiguration) ([]observedBGPSession, bool, error) {
@@ -89,8 +96,10 @@ func observeBGPSessions(ctx context.Context, c client.Client, config *networking
 		return nil, false, err
 	}
 	nodeLabels := make(map[string]labels.Set, len(nodes.Items))
+	nodeReady := make(map[string]bool, len(nodes.Items))
 	for i := range nodes.Items {
 		nodeLabels[nodes.Items[i].Name] = labels.Set(nodes.Items[i].Labels)
+		nodeReady[nodes.Items[i].Name] = isNodeReady(&nodes.Items[i])
 	}
 	groups := sessionPeerGroups(config)
 	out := make([]observedBGPSession, 0, len(sessions.Items))
@@ -125,6 +134,7 @@ func observeBGPSessions(ctx context.Context, c client.Client, config *networking
 		}
 		out = append(out, observedBGPSession{
 			Node: node, Peer: peer, VRF: vrf, BGPStatus: bgpStatus, BFDStatus: bfdStatus,
+			NodeReady: nodeReady[node],
 		})
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -134,6 +144,18 @@ func observeBGPSessions(ctx context.Context, c client.Client, config *networking
 		return out[i].Peer < out[j].Peer
 	})
 	return out, true, nil
+}
+
+// isNodeReady reports whether node's Ready condition is True. A node that
+// has not reported the condition counts as not Ready.
+func isNodeReady(node *corev1.Node) bool {
+	for _, condition := range node.Status.Conditions {
+		if condition.Type == corev1.NodeReady {
+			return condition.Status == corev1.ConditionTrue
+		}
+	}
+
+	return false
 }
 
 func expectedBGPSessionCount(ctx context.Context, c client.Client, config *networkingapi.BGPCloudConfiguration) (int, error) {
@@ -229,20 +251,45 @@ func setBGPSessionCondition(config *networkingapi.BGPCloudConfiguration, session
 		condition.Message = fmt.Sprintf("No BGP sessions reported for %d configured peer(s)", len(desiredPeers(config)))
 	} else {
 		notEstablished := 0
+		notReady := make(map[string]int)
 		for _, session := range sessions {
+			if !session.NodeReady {
+				notReady[session.Node]++
+				continue
+			}
+
 			if session.BGPStatus != "Established" {
 				notEstablished++
 			}
 		}
-		if notEstablished == 0 && len(sessions) >= expected {
+
+		stale := 0
+		for _, n := range notReady {
+			stale += n
+		}
+
+		if notEstablished == 0 && stale == 0 && len(sessions) >= expected {
 			condition.Status = metav1.ConditionTrue
 			condition.Reason = "Established"
 			condition.Message = fmt.Sprintf("%d/%d expected BGP session(s) are Established", len(sessions), expected)
 		} else {
 			condition.Status = metav1.ConditionFalse
 			condition.Reason = "SessionNotEstablished"
-			condition.Message = fmt.Sprintf("%d/%d expected BGP session(s) are Established (%d reported in a non-Established state)", len(sessions)-notEstablished, expected, notEstablished)
+			condition.Message = fmt.Sprintf("%d/%d expected BGP session(s) are Established (%d reported in a non-Established state", len(sessions)-notEstablished-stale, expected, notEstablished)
+			if stale > 0 {
+				names := make([]string, 0, len(notReady))
+				for name := range notReady {
+					names = append(names, name)
+				}
+
+				sort.Strings(names)
+				condition.Message += fmt.Sprintf(", %d on router node(s) not Ready: %s", stale, strings.Join(names, ", "))
+			}
+
+			condition.Message += ")"
 		}
 	}
+
+	condition.Message = truncateConditionMessage(condition.Message)
 	meta.SetStatusCondition(&config.Status.Conditions, condition)
 }
