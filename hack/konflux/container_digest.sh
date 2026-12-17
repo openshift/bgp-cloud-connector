@@ -1,1 +1,1 @@
-export OPERATOR_IMAGE_PULLSPEC='registry.redhat.io/bgpcc/bgp-cloud-connector-rhel9-operator@sha256:fca2966d8ffa2c4d8d4b71f7c6381242dde9eaf4b25cad64469d6ff154179517'
+export OPERATOR_IMAGE_PULLSPEC='registry.redhat.io/bgpcc/bgp-cloud-connector-rhel9-operator@sha256:f5392b5a12e60deeab1d8e68e05a9de1ad8c461b05dc5dd0490610cadd2f3aa9'
