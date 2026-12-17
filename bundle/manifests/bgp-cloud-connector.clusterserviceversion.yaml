@@ -46,7 +46,7 @@ metadata:
     capabilities: Basic Install
     categories: Networking
     containerImage: controller:latest
-    createdAt: "2026-12-02T21:24:00Z"
+    createdAt: "2026-12-16T13:10:22Z"
     description: Automates L3 direct routing between CUDN Pod networks and external
       networks via BGP on OpenShift. Cloud platform aware — auto-discovers BGP infrastructure
       on AWS (VPC Route Server), Azure (Route Server), and GCP (Cloud Router), and
@@ -67,7 +67,7 @@ metadata:
     operatorframework.io/arch.amd64: supported
     operatorframework.io/arch.arm64: supported
     operatorframework.io/os.linux: supported
-  name: bgp-cloud-connector.v1.2.0
+  name: bgp-cloud-connector.v1.2.1
   namespace: placeholder
 spec:
   apiservicedefinitions: {}
@@ -409,4 +409,4 @@ spec:
   minKubeVersion: 1.31.0
   provider:
     name: Red Hat
-  version: 1.2.0
+  version: 1.2.1
