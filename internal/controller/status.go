@@ -122,6 +122,15 @@ func routingStatusEqual(a, b networkingapi.BGPRoutingStatus) bool {
 	return apiequality.Semantic.DeepEqual(a, b)
 }
 
+// truncateConditionMessages keeps every condition message inside the API's
+// limit. The status patch helpers apply it to whatever they are about to
+// write, so a long message from any caller cannot get the update rejected.
+func truncateConditionMessages(conds []metav1.Condition) {
+	for i := range conds {
+		conds[i].Message = truncateConditionMessage(conds[i].Message)
+	}
+}
+
 // patchConfigStatus updates status when desired differs from the etcd baseline.
 // baselineStatus must be a DeepCopy of status as read from the API server at reconcile start.
 func (r *BGPCloudConfigurationReconciler) patchConfigStatus(
@@ -132,6 +141,7 @@ func (r *BGPCloudConfigurationReconciler) patchConfigStatus(
 ) error {
 	desired := config.DeepCopy()
 	mutate(desired)
+	truncateConditionMessages(desired.Status.Conditions)
 
 	if configStatusEqual(baselineStatus, desired.Status) {
 		// Skip Status().Update when desired status matches etcd to avoid hot-loop writes.
@@ -173,6 +183,7 @@ func (r *BGPRoutingReconciler) patchRoutingStatus(
 ) error {
 	desired := routing.DeepCopy()
 	mutate(desired)
+	truncateConditionMessages(desired.Status.Conditions)
 
 	if routingStatusEqual(baselineStatus, desired.Status) {
 		// Skip Status().Update when desired status matches etcd to avoid hot-loop writes.
@@ -197,8 +208,8 @@ func (r *BGPCloudConfigurationReconciler) reportDeletionBlocked(
 	}
 	sort.Strings(names)
 
-	condMessage := truncateConditionMessage(fmt.Sprintf("%d BGPRouting CR(s) must be deleted first: %s",
-		len(names), strings.Join(names, ", ")))
+	condMessage := fmt.Sprintf("%d BGPRouting CR(s) must be deleted first: %s",
+		len(names), strings.Join(names, ", "))
 
 	return r.patchConfigStatus(ctx, config, baselineStatus, func(c *networkingapi.BGPCloudConfiguration) {
 		meta.SetStatusCondition(&c.Status.Conditions, metav1.Condition{
