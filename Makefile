@@ -178,7 +178,7 @@ test-e2e: ## Run shared e2e tests (requires cluster + external BGP peer). Usage:
 test-e2e-aws: ## Run AWS e2e tests (requires cluster + IRSA configured). Usage: make test-e2e-aws <profile>
 	$(eval E2E_PROFILE := $(filter-out $@,$(MAKECMDGOALS)))
 	@[ -n "$(E2E_PROFILE)$(E2E_MANIFEST_DIR)" ] || { echo "Usage: make test-e2e-aws <profile-name>, or set E2E_MANIFEST_DIR"; exit 1; }
-	E2E_PROFILE=$(E2E_PROFILE) go test ./test/e2e/aws/ -v -timeout 60m -count=1
+	E2E_PROFILE=$(E2E_PROFILE) go test ./test/e2e/aws/ -v -timeout 90m -count=1
 
 .PHONY: test-e2e-azure
 test-e2e-azure: ## Run Azure e2e tests (requires cluster + Route Server estate). Usage: make test-e2e-azure <profile>
