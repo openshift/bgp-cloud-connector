@@ -7,6 +7,9 @@ entries:
   name: bgp-cloud-connector
   schema: olm.package
 - entries:
+  - name: bgp-cloud-connector.v1.2.1
+    replaces: bgp-cloud-connector.v1.2.0
+    skipRange: <1.2.1
   - name: bgp-cloud-connector.v1.2.0
     replaces: bgp-cloud-connector.v1.1.1
     skipRange: <1.2.0
@@ -27,6 +30,9 @@ entries:
   name: stable
   package: bgp-cloud-connector
   schema: olm.channel
+- image: registry.redhat.io/bgpcc/bgp-cloud-connector-operator-bundle@sha256:9a13327edd072eabaa774590a346d67b43a4618c0a869ec1f375315bcea72f89
+  name: bgp-cloud-connector.v1.2.1
+  schema: olm.bundle
 - image: registry.redhat.io/bgpcc/bgp-cloud-connector-operator-bundle@sha256:ca0ca18723159e77a2f7cd979c8d87176ff798e834a2065d80534248f756a4d7
   name: bgp-cloud-connector.v1.2.0
   schema: olm.bundle
