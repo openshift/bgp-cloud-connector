@@ -51,6 +51,13 @@ spec:
       name: HYPERSHIFT_NODE_COUNT
       default: "3"
       type: string
+    - description: |
+        Cincinnati release channel to resolve the OpenShift release image from.
+        Use "candidate" when the FBC targets an OCP version that is not GA yet
+        and its "stable" channel is still empty.
+      name: RELEASE_CHANNEL
+      default: "stable"
+      type: string
   tasks:
     - name: parse-metadata
       taskRef:
@@ -349,7 +356,7 @@ spec:
             }
         - name: releases
           value: |
-            {"latest":{"release":{"channel":"stable","version":"$(tasks.pick-cluster-params.results.ocpVersion)","architecture":"multi"}}}
+            {"latest":{"release":{"channel":"$(params.RELEASE_CHANNEL)","version":"$(tasks.pick-cluster-params.results.ocpVersion)","architecture":"multi"}}}
     - name: deploy-operator
       runAfter:
         - provision-cluster
