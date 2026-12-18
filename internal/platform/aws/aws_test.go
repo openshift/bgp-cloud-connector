@@ -1720,6 +1720,62 @@ func TestAWSMetrics_PeersManagedGaugeCountsActualNotDesired(t *testing.T) {
 	}
 }
 
+// TestCountManagedPeers_SkipsDeletingAndFailedPeers: the count behind the
+// cloud_peers_managed gauge includes available peers and pending ones, which
+// EC2 is still creating. A peer EC2 is removing or has given up on is not
+// counted.
+func TestCountManagedPeers_SkipsDeletingAndFailedPeers(t *testing.T) {
+	cases := []struct {
+		state ec2types.RouteServerPeerState
+		want  int
+	}{
+		{ec2types.RouteServerPeerStateAvailable, 6},
+		{ec2types.RouteServerPeerStatePending, 6},
+		{ec2types.RouteServerPeerStateDeleting, 4},
+		{ec2types.RouteServerPeerStateFailing, 4},
+		{ec2types.RouteServerPeerStateFailed, 4},
+	}
+
+	for _, tc := range cases {
+		t.Run(string(tc.state), func(t *testing.T) {
+			peers := []ec2types.RouteServerPeer{
+				testManagedPeer("ep-a1", "10.0.1.10"),
+				testManagedPeer("ep-a2", "10.0.1.10"),
+				testManagedPeer("ep-b1", "10.0.2.10"),
+				testManagedPeer("ep-b2", "10.0.2.10"),
+				testManagedPeer("ep-c1", "10.0.3.10"),
+				testManagedPeer("ep-c2", "10.0.3.10"),
+			}
+			for i := range peers {
+				peers[i].State = ec2types.RouteServerPeerStateAvailable
+			}
+			peers[0].State = tc.state
+			peers[1].State = tc.state
+
+			mock := &mockEC2{
+				describePeersFunc: func(_ *ec2.DescribeRouteServerPeersInput) (*ec2.DescribeRouteServerPeersOutput, error) {
+					return &ec2.DescribeRouteServerPeersOutput{RouteServerPeers: peers}, nil
+				},
+			}
+			p := newTestPlatform(mock)
+			nodes := []platform.RouterNode{
+				{Name: "node-a", PrivateIP: "10.0.1.10", Zone: "us-east-1a", ProviderID: "aws:///us-east-1a/i-a"},
+				{Name: "node-b", PrivateIP: "10.0.2.10", Zone: "us-east-1b", ProviderID: "aws:///us-east-1b/i-b"},
+				{Name: "node-c", PrivateIP: "10.0.3.10", Zone: "us-east-1c", ProviderID: "aws:///us-east-1c/i-c"},
+			}
+
+			got, err := p.countManagedPeers(context.Background(), nodeIPsByAZ(nodes), nil)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if got != tc.want {
+				t.Errorf("managed peers = %d, want %d with node-a's two peers %s", got, tc.want, tc.state)
+			}
+		})
+	}
+}
+
 func TestAWSMetrics_LocalErrorsDoNotIncrement(t *testing.T) {
 	discoverBefore := platform.APIErrorCount(platform.PlatformAWS, platform.OpDiscover)
 	sourceBefore := platform.APIErrorCount(platform.PlatformAWS, platform.OpNodeForwarding)
