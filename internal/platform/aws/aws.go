@@ -140,6 +140,12 @@ func (p *Platform) ReconcileNodes(ctx context.Context, nodes []platform.RouterNo
 		}
 	}
 
+	// A wait is reported only on its own. Alongside a failure, the controller
+	// would wait it out and the failure would not reach the status.
+	if forwardingErr != nil && errors.Is(peeringErr, platform.ErrPeersPending) {
+		return forwardingErr
+	}
+
 	return errors.Join(forwardingErr, peeringErr)
 }
 
